@@ -2,6 +2,7 @@ package com.medops.module.lab;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.medops.module.lab.sim.MysqlState;
 import com.medops.module.lab.sim.SimulatedSystem;
 import com.medops.module.lab.sim.VfsNode;
 
@@ -92,9 +93,56 @@ public final class ConditionEvaluator {
                 boolean met = n != null && n.getContent() != null && n.getContent().contains(contains);
                 return new ConditionResult(path + " 内容应包含 " + contains, met);
             }
+            case "mysql_database" -> {
+                String name = c.path("name").asText();
+                boolean exists = c.path("exists").asBoolean(true);
+                boolean met = sys.getMysql().database(name) != null;
+                return new ConditionResult("数据库 " + name + " 应" + (exists ? "存在" : "不存在"), met == exists);
+            }
+            case "mysql_table" -> {
+                String database = c.path("database").asText();
+                String name = c.path("name").asText();
+                boolean exists = c.path("exists").asBoolean(true);
+                boolean met = sys.getMysql().table(database, name) != null;
+                return new ConditionResult("表 " + database + "." + name + " 应" + (exists ? "存在" : "不存在"), met == exists);
+            }
+            case "mysql_row" -> {
+                String database = c.path("database").asText();
+                String table = c.path("table").asText();
+                String column = c.path("column").asText();
+                String value = c.path("value").asText();
+                boolean exists = c.path("exists").asBoolean(true);
+                boolean found = rowExists(sys.getMysql(), database, table, column, value);
+                return new ConditionResult("表 " + database + "." + table + " 中 " + column + "=" + value + " 的记录应" + (exists ? "存在" : "不存在"), found == exists);
+            }
+            case "docker_container" -> {
+                String name = c.path("name").asText();
+                boolean running = c.path("running").asBoolean(true);
+                var container = sys.getDocker().findContainer(name);
+                boolean isRunning = container != null && "Running".equals(container.getStatus());
+                return new ConditionResult("容器 " + name + " 应" + (running ? "正在运行" : "停止/移除"), isRunning == running);
+            }
+            case "topology_device" -> {
+                String name = c.path("name").asText();
+                String status = c.path("status").asText("UP");
+                boolean met = sys.getTopology().isUp(name) == "UP".equals(status);
+                return new ConditionResult("网络设备 " + name + " 应处于 " + status + " 状态", met);
+            }
             default -> {
                 return new ConditionResult("未知条件", true);
             }
         }
+    }
+
+    private static boolean rowExists(MysqlState mysql, String database, String table, String column, String value) {
+        MysqlState.Table t = mysql.table(database, table);
+        if (t == null) {
+            return false;
+        }
+        int ci = t.getColumns().indexOf(column);
+        if (ci < 0) {
+            return false;
+        }
+        return t.getRows().stream().anyMatch(r -> r.size() > ci && value.equals(r.get(ci)));
     }
 }

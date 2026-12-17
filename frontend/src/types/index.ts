@@ -224,3 +224,239 @@ export interface LabSnapshot {
   name: string
   createdAt: string
 }
+
+// 运维工单
+export interface Ticket {
+  id: number
+  ticketNo: string
+  title: string
+  category: string
+  priority: string
+  description: string | null
+  status: string
+  solution: string | null
+  creatorId: number
+  assigneeId: number | null
+  createdAt: string
+  updatedAt: string
+  resolvedAt: string | null
+}
+
+export interface TicketStats {
+  total: number
+  pending: number
+  processing: number
+  resolved: number
+  byCategory: Record<string, number>
+}
+
+// 面试题库
+export interface InterviewQuestion {
+  id: number
+  category: string
+  type: string
+  question: string
+  options: string | null
+  answer: string | null
+  analysis: string | null
+  difficultyLevel: string
+  tags: string | null
+  createdAt: string | null
+  updatedAt: string | null
+}
+
+export interface ExamRecord {
+  id: number
+  userId: number
+  examType: string
+  totalScore: number
+  score: number
+  correctCount: number
+  totalCount: number
+  durationSeconds: number
+  startedAt: string
+  endedAt: string | null
+}
+
+export interface ExamAnswerDetail {
+  questionId: number
+  question: string
+  options: string | null
+  userAnswer: string | null
+  correctAnswer: string | null
+  correct: boolean
+  analysis: string | null
+}
+
+export interface ExamDetail {
+  exam: ExamRecord
+  answers: ExamAnswerDetail[]
+}
+
+export interface PaperQuestion {
+  questionId: number
+  type: string
+  question: string
+  options: string | null
+}
+
+export interface UserErrorRecord {
+  id: number
+  userId: number
+  questionId: number
+  questionType: string
+  wrongAnswer: string | null
+  correctAnswer: string | null
+  reviewCount: number
+  createdAt: string
+}
+
+// 学习评估
+export interface AbilityDimension {
+  dimension: string
+  name: string
+  score: number
+}
+
+export interface AbilityReport {
+  overall: number
+  dimensions: AbilityDimension[]
+  labCount: number
+  labAvgScore: number
+  examCount: number
+  examAvgScore: number
+  suggestions: string[]
+}
+
+// 监控中心
+export interface MonitoringServiceInfo {
+  name: string
+  description: string
+  running: boolean
+  health: string
+  ports: number[]
+}
+
+export interface MonitoringOverview {
+  hostname: string
+  ip: string
+  os: string
+  cpuCount: number
+  cpuUsage: number
+  memTotalMb: number
+  memUsedMb: number
+  diskTotalMb: number
+  diskUsedMb: number
+  activeAlerts: number
+  simulated: boolean
+  services: MonitoringServiceInfo[]
+}
+
+export interface MonitoringAlertRule {
+  id: number
+  name: string
+  metric: string
+  operator: string
+  threshold: number
+  severity: string
+  target: string | null
+  enabled: number
+}
+
+export interface MonitoringAlert {
+  id: number
+  ruleId: number
+  metric: string
+  target: string | null
+  metricValue: number
+  message: string
+  severity: string
+  status: string
+  createdAt: string
+  resolvedAt: string | null
+}
+
+// 日志中心
+export interface LogEntry {
+  time: string
+  unit: string
+  level: string
+  message: string
+}
+
+// 故障演练
+export interface DrillScenario {
+  environmentId: number
+  environmentName: string
+  environmentCode: string
+  taskId: number
+  title: string
+  description: string
+  objective: string
+  background: string | null
+  symptom: string | null
+  difficultyLevel: string
+  score: number
+}
+
+export interface DrillHistory {
+  sessionId: number
+  environmentName: string
+  taskTitle: string | null
+  status: string
+  score: number | null
+  startedAt: string
+  endedAt: string | null
+}
+
+// 后台管理
+export interface SysUser {
+  id: number
+  username: string
+  nickname: string
+  email: string | null
+  avatar: string | null
+  role: string
+  status: number
+  createdAt: string
+}
+
+export interface AdminStats {
+  userCount: number
+  studentCount: number
+  adminCount: number
+  knowledgeCount: number
+  labTaskCount: number
+  examCount: number
+  ticketCount: number
+  activeAlertCount: number
+  examsByType: Record<string, number>
+}
+
+export interface SimulationScenario {
+  id: number
+  name: string
+  code: string
+  category: string
+  background: string | null
+  businessImpact: string | null
+  rootCause: string | null
+  diagnosisSteps: string | null
+  recoveryCondition: string | null
+  scoringRule: string | null
+  difficultyLevel: string
+  initialState: string | null
+  initialLogs: string | null
+  createdAt: string | null
+  updatedAt: string | null
+}
+
+export interface OperationLog {
+  id: number
+  userId: number | null
+  username: string
+  module: string
+  action: string
+  detail: string | null
+  createdAt: string
+}

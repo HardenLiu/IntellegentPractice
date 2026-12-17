@@ -2,8 +2,8 @@
   <div class="page-container lab-page">
     <div class="page-header">
       <div>
-        <h1>Linux 实验室</h1>
-        <p>在模拟的医院服务器终端中练习 Linux 命令，完成实验任务并获得状态驱动评分。</p>
+        <h1>{{ pageTitle }}</h1>
+        <p>在模拟的医院服务器终端中练习命令，完成实验任务并获得状态驱动评分。</p>
       </div>
       <el-select v-model="selectedEnvId" class="env-select" @change="onEnvChange">
         <el-option v-for="e in environments" :key="e.id" :label="e.name" :value="e.id" />
@@ -196,6 +196,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
   apiLabEnvironments, apiLabTasks, apiActiveSession, apiStartSession, apiFinishSession,
@@ -204,6 +205,7 @@ import {
 import TerminalPanel from '@/components/TerminalPanel.vue'
 import type { LabEnvironment, LabTask, LabSession, ServerState, ScoreDetail, LabSnapshot } from '@/types'
 
+const route = useRoute()
 const loading = ref(true)
 const environments = ref<LabEnvironment[]>([])
 const selectedEnvId = ref<number | null>(null)
@@ -216,6 +218,16 @@ const scoreDetail = ref<ScoreDetail | null>(null)
 const showScore = ref(false)
 
 let refreshTimer: number | null = null
+
+const pageTitle = computed(() => {
+  const code = route.params.envCode as string | undefined
+  if (code) {
+    const env = environments.value.find((e) => e.code === code)
+    if (env) return env.name
+  }
+  const current = environments.value.find((e) => e.id === selectedEnvId.value)
+  return current ? current.name : '运维实验室'
+})
 
 const memPercent = computed(() => {
   const s = serverState.value
@@ -233,7 +245,9 @@ onMounted(async () => {
   try {
     environments.value = await apiLabEnvironments()
     if (environments.value.length) {
-      selectedEnvId.value = environments.value[0].id
+      const code = route.params.envCode as string | undefined
+      const target = code ? environments.value.find((e) => e.code === code) : null
+      selectedEnvId.value = target ? target.id : environments.value[0].id
       tasks.value = await apiLabTasks(selectedEnvId.value)
       if (tasks.value.length) selectedTask.value = tasks.value[0]
     }

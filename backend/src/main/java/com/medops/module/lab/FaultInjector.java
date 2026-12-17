@@ -38,6 +38,15 @@ public final class FaultInjector {
             case "spawn_process" -> sys.getProcesses().spawn("root",
                     op.path("cpu").asDouble(50), op.path("mem").asDouble(100), op.path("command").asText());
             case "write_file" -> writeFile(sys, op);
+            case "device_down" -> sys.getTopology().setStatus(op.path("name").asText(), "DOWN");
+            case "device_up" -> sys.getTopology().setStatus(op.path("name").asText(), "UP");
+            case "docker_stop" -> {
+                var c = sys.getDocker().findContainer(op.path("name").asText());
+                if (c != null) {
+                    c.setStatus("Exited");
+                }
+            }
+            case "mysql_drop_database" -> sys.getMysql().getDatabases().remove(op.path("name").asText());
             default -> {
             }
         }

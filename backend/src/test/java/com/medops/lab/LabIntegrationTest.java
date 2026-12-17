@@ -74,21 +74,26 @@ class LabIntegrationTest {
     }
 
     @Test
-    void listThreeEnvironments() throws Exception {
+    void listAllEnvironments() throws Exception {
         mockMvc.perform(get("/api/labs/environments").header("Authorization", "Bearer " + token))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.code").value(0))
-                .andExpect(jsonPath("$.data.length()").value(3))
+                .andExpect(jsonPath("$.data.length()").value(8))
                 .andExpect(jsonPath("$.data[0].code").value("his-server"))
                 .andExpect(jsonPath("$.data[1].code").value("lis-server"))
-                .andExpect(jsonPath("$.data[2].code").value("pacs-server"));
+                .andExpect(jsonPath("$.data[2].code").value("pacs-server"))
+                .andExpect(jsonPath("$.data[3].code").value("mysql-server"))
+                .andExpect(jsonPath("$.data[4].code").value("java-server"))
+                .andExpect(jsonPath("$.data[5].code").value("docker-host"))
+                .andExpect(jsonPath("$.data[6].code").value("hospital"))
+                .andExpect(jsonPath("$.data[7].code").value("network-lab"));
     }
 
     @Test
-    void listFifteenTasksTotal() {
+    void listThirtySixTasksTotal() {
         List<EnvironmentResponse> envs = labService.listEnvironments();
         int total = envs.stream().mapToInt(e -> labService.listTasks(e.id()).size()).sum();
-        assertEquals(15, total);
+        assertEquals(36, total);
     }
 
     @Test

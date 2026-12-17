@@ -879,6 +879,9 @@ public class LinuxCommandEngine {
         registerSystemCommands();
         registerServiceCommands();
         registerNetworkCommands();
+        registerDatabaseCommands();
+        registerDockerCommands();
+        registerJavaCommands();
         registerTerminalCommands();
     }
 
@@ -1430,6 +1433,307 @@ public class LinuxCommandEngine {
             sb.append(" 2  ").append(ip).append("  1.20 ms\n");
             return CommandResult.ok(sb.toString());
         });
+    }
+
+    // ---------------- 数据库命令（MySQL 模拟） ----------------
+
+    private void registerDatabaseCommands() {
+        register("mysql", (a, stdin, sys) -> {
+            StringBuilder sql = new StringBuilder();
+            for (int i = 0; i < a.length; i++) {
+                if ("-e".equals(a[i]) && i + 1 < a.length) {
+                    sql.append(a[++i]).append(' ');
+                } else if (a[i].startsWith("-e") && a[i].length() > 2) {
+                    sql.append(a[i].substring(2)).append(' ');
+                }
+            }
+            if (sql.length() == 0 && stdin != null) {
+                sql.append(stdin);
+            }
+            String s = sql.toString().trim();
+            if (s.isEmpty()) {
+                return CommandResult.ok("Welcome to the MySQL monitor.  Commands end with ; or \\g.\n"
+                        + "Your MySQL connection id is 1\nServer version: 8.0.36 MySQL Community Server\n\n"
+                        + "Type 'help;' or '\\h' for help. Type '\\c' to clear the current input statement.\n");
+            }
+            StringBuilder out = new StringBuilder();
+            for (String stmt : s.split(";")) {
+                String t = stmt.trim();
+                if (t.isEmpty()) {
+                    continue;
+                }
+                String r = SqlEngine.execute(sys.getMysql(), t);
+                if (!r.isEmpty()) {
+                    out.append(r).append('\n');
+                }
+            }
+            return CommandResult.ok(out.toString());
+        });
+        register("sql", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                throw new CmdError("sql: missing statement");
+            }
+            return CommandResult.ok(SqlEngine.execute(sys.getMysql(), String.join(" ", a)));
+        });
+    }
+
+    // ---------------- Docker 命令（模拟） ----------------
+
+    private void registerDockerCommands() {
+        register("docker", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                return CommandResult.ok("Usage:  docker [OPTIONS] COMMAND\n\nManagement Commands:\n  network    Manage networks\n  volume     Manage volumes\n\nCommands:\n  ps         List containers\n  images     List images\n  run        Create and run a new container\n  start      Start stopped containers\n  stop       Stop running containers\n  rm         Remove containers\n  logs       Fetch the logs of a container\n  inspect    Display detailed information\n");
+            }
+            DockerState d = sys.getDocker();
+            return switch (a[0]) {
+                case "ps" -> dockerPs(d, a);
+                case "images" -> dockerImages(d);
+                case "run" -> dockerRun(d, a);
+                case "stop" -> dockerStop(d, a);
+                case "start" -> dockerStart(d, a);
+                case "rm" -> dockerRm(d, a);
+                case "logs" -> dockerLogs(d, a);
+                case "inspect" -> dockerInspect(d, a);
+                case "network" -> dockerNetwork(d, a);
+                case "volume" -> dockerVolume(d, a);
+                default -> CommandResult.error("docker: unknown command: " + a[0]);
+            };
+        });
+    }
+
+    private static CommandResult dockerPs(DockerState d, String[] a) {
+        boolean all = false;
+        for (String x : a) {
+            if ("-a".equals(x)) {
+                all = true;
+            }
+        }
+        List<DockerState.Container> list = all ? d.getContainers() : d.running();
+        StringBuilder sb = new StringBuilder("CONTAINER ID   IMAGE         COMMAND                  STATUS         PORTS           NAMES\n");
+        for (DockerState.Container c : list) {
+            sb.append(String.format("%-14s %-13s %-24s %-14s %-15s %s\n",
+                    c.getId(), c.getImage(), truncate(c.getCommand(), 24), c.getStatus(), c.getPorts(), c.getName()));
+        }
+        return CommandResult.ok(sb.toString());
+    }
+
+    private static CommandResult dockerImages(DockerState d) {
+        StringBuilder sb = new StringBuilder("REPOSITORY   TAG       IMAGE ID       SIZE\n");
+        for (DockerState.Image i : d.getImages()) {
+            sb.append(String.format("%-12s %-9s %-14s %dMB\n", i.getRepository(), i.getTag(), i.getId(), i.getSizeMb()));
+        }
+        return CommandResult.ok(sb.toString());
+    }
+
+    private static CommandResult dockerRun(DockerState d, String[] a) {
+        String name = null;
+        String image = null;
+        String ports = "";
+        for (int i = 0; i < a.length; i++) {
+            if ("-d".equals(a[i])) {
+                continue;
+            }
+            if ("--name".equals(a[i]) && i + 1 < a.length) {
+                name = a[++i];
+            } else if ("-p".equals(a[i]) && i + 1 < a.length) {
+                ports = a[++i] + "/tcp";
+            } else if ("-v".equals(a[i]) && i + 1 < a.length) {
+                i++;
+            } else if (a[i].startsWith("-")) {
+                continue;
+            } else if (image == null) {
+                image = a[i];
+            }
+        }
+        if (image == null) {
+            return CommandResult.error("docker run: missing image name");
+        }
+        DockerState.Image img = d.findImage(image);
+        if (img == null) {
+            return CommandResult.error("Unable to find image '" + image + "' locally");
+        }
+        String id = "c" + (d.getNextContainerId());
+        d.setNextContainerId(d.getNextContainerId() + 1);
+        DockerState.Container c = new DockerState.Container();
+        c.setId(id);
+        c.setName(name == null ? img.getRepository() + "-" + id : name);
+        c.setImage(image);
+        c.setStatus("Running");
+        c.setPorts(ports);
+        c.setNetwork("bridge");
+        c.setCommand(img.getRepository());
+        c.setCpuPercent(1.0);
+        c.setMemMb(24);
+        d.getContainers().add(c);
+        return CommandResult.ok(id + "\n");
+    }
+
+    private static CommandResult dockerStop(DockerState d, String[] a) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 1; i < a.length; i++) {
+            DockerState.Container c = d.findContainer(a[i]);
+            if (c == null) {
+                sb.append("Error response from daemon: No such container: ").append(a[i]).append('\n');
+            } else {
+                c.setStatus("Exited");
+                sb.append(c.getName()).append('\n');
+            }
+        }
+        return CommandResult.ok(sb.toString());
+    }
+
+    private static CommandResult dockerStart(DockerState d, String[] a) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 1; i < a.length; i++) {
+            DockerState.Container c = d.findContainer(a[i]);
+            if (c == null) {
+                sb.append("Error response from daemon: No such container: ").append(a[i]).append('\n');
+            } else {
+                c.setStatus("Running");
+                sb.append(c.getName()).append('\n');
+            }
+        }
+        return CommandResult.ok(sb.toString());
+    }
+
+    private static CommandResult dockerRm(DockerState d, String[] a) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 1; i < a.length; i++) {
+            DockerState.Container c = d.findContainer(a[i]);
+            if (c == null) {
+                sb.append("Error response from daemon: No such container: ").append(a[i]).append('\n');
+            } else {
+                d.getContainers().remove(c);
+                sb.append(a[i]).append('\n');
+            }
+        }
+        return CommandResult.ok(sb.toString());
+    }
+
+    private static CommandResult dockerLogs(DockerState d, String[] a) {
+        if (a.length < 2) {
+            return CommandResult.error("docker logs: requires a container");
+        }
+        DockerState.Container c = d.findContainer(a[a.length - 1]);
+        if (c == null) {
+            return CommandResult.error("Error response from daemon: No such container: " + a[a.length - 1]);
+        }
+        return CommandResult.ok("2026-12-17T09:00:00Z " + c.getName() + " starting...\n"
+                + "2026-12-17T09:00:01Z " + c.getName() + " ready.\n");
+    }
+
+    private static CommandResult dockerInspect(DockerState d, String[] a) {
+        if (a.length < 2) {
+            return CommandResult.error("docker inspect: requires a container");
+        }
+        DockerState.Container c = d.findContainer(a[a.length - 1]);
+        if (c == null) {
+            return CommandResult.error("Error: No such object: " + a[a.length - 1]);
+        }
+        return CommandResult.ok("[\n  {\n    \"Id\": \"" + c.getId() + "\",\n    \"Name\": \"/" + c.getName() + "\",\n"
+                + "    \"State\": { \"Status\": \"" + c.getStatus() + "\" },\n"
+                + "    \"Config\": { \"Image\": \"" + c.getImage() + "\" }\n  }\n]\n");
+    }
+
+    private static CommandResult dockerNetwork(DockerState d, String[] a) {
+        StringBuilder sb = new StringBuilder("NETWORK ID     NAME      DRIVER    SCOPE\n");
+        for (DockerState.Net n : d.getNetworks()) {
+            sb.append(String.format("%-14s %-9s %-9s local\n", "net-" + n.getName().hashCode(), n.getName(), n.getDriver()));
+        }
+        return CommandResult.ok(sb.toString());
+    }
+
+    private static CommandResult dockerVolume(DockerState d, String[] a) {
+        StringBuilder sb = new StringBuilder("DRIVER    VOLUME NAME\n");
+        for (DockerState.Volume v : d.getVolumes()) {
+            sb.append("local     ").append(v.getName()).append('\n');
+        }
+        return CommandResult.ok(sb.toString());
+    }
+
+    private static String truncate(String s, int n) {
+        return s.length() <= n ? s : s.substring(0, n);
+    }
+
+    // ---------------- Java / JVM 命令 ----------------
+
+    private void registerJavaCommands() {
+        register("jps", (a, stdin, sys) -> {
+            List<SimProcess> javaProcs = sys.getProcesses().findByPattern("java");
+            List<SimProcess> appProcs = sys.getProcesses().getProcesses().stream()
+                    .filter(p -> p.command().contains("-service") || p.command().contains("-app") || p.command().contains("his-app"))
+                    .toList();
+            StringBuilder sb = new StringBuilder();
+            for (SimProcess p : javaProcs) {
+                sb.append(p.pid()).append(" ").append(p.command()).append('\n');
+            }
+            for (SimProcess p : appProcs) {
+                if (javaProcs.stream().noneMatch(j -> j.pid() == p.pid())) {
+                    sb.append(p.pid()).append(" ").append(p.command()).append('\n');
+                }
+            }
+            return CommandResult.ok(sb.length() == 0 ? "" : sb.toString());
+        });
+
+        register("jstat", (a, stdin, sys) -> {
+            int pid = pidArg(a);
+            if (pid < 0) {
+                return CommandResult.error("jstat: invalid pid");
+            }
+            return CommandResult.ok(" S0C    S1C    S0U    S1U      EC       EU        OC         OU       MC     MU\n"
+                    + " 512.0  512.0   0.0   256.0  4096.0   1024.0   16384.0   4096.0   7168.0 5120.0\n");
+        });
+
+        register("jmap", (a, stdin, sys) -> {
+            return CommandResult.ok("Heap Configuration:\n   MinHeapFreeRatio = 40\n   MaxHeapFreeRatio = 70\n   MaxHeapSize = 2147483648 (2048.0MB)\n\nHeap Usage:\n   Used = 512.0MB\n   Committed = 1024.0MB\n");
+        });
+
+        register("jstack", (a, stdin, sys) -> {
+            int pid = pidArg(a);
+            if (pid < 0) {
+                return CommandResult.error("jstack: invalid pid");
+            }
+            return CommandResult.ok("Full thread dump Java HotSpot(TM) 64-Bit Server VM (17.0.9+11):\n\n"
+                    + "\"main\" #1 prio=5 os_prio=0 tid=0x00007f nid=0x1 runnable [0x00007f]\n"
+                    + "   java.lang.Thread.State: RUNNABLE\n        at org.springframework.boot.SpringApplication.run(SpringApplication.java:1300)\n");
+        });
+
+        register("jar", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                throw new CmdError("jar: missing arguments");
+            }
+            if ("tf".equals(a[0]) && a.length > 1) {
+                return CommandResult.ok("META-INF/MANIFEST.MF\norg/springframework/boot/loader/JarLauncher.class\nBOOT-INF/classes/com/medops/app/Application.class\n");
+            }
+            return CommandResult.error("jar: unsupported option " + a[0]);
+        });
+
+        register("java", (a, stdin, sys) -> {
+            // java -jar app.jar 启动应用
+            boolean jar = false;
+            String jarFile = null;
+            for (int i = 0; i < a.length; i++) {
+                if ("-jar".equals(a[i]) && i + 1 < a.length) {
+                    jar = true;
+                    jarFile = a[++i];
+                }
+            }
+            if (jar && jarFile != null) {
+                sys.getProcesses().spawn(sys.currentUser(), 4.0, 512, "java -jar " + jarFile);
+                sys.getLogs().append("app", "Starting application " + jarFile + " ...");
+                return CommandResult.ok("Starting application on port 8080 ...\n");
+            }
+            return CommandResult.ok("openjdk version \"17.0.9\" 2023-10-17\nOpenJDK Runtime Environment (build 17.0.9+11)\n");
+        });
+    }
+
+    private static int pidArg(String[] a) {
+        for (String x : a) {
+            if (x.matches("\\d+")) {
+                return Integer.parseInt(x);
+            }
+        }
+        return -1;
     }
 
     // ---------------- 终端命令 ----------------

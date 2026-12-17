@@ -32,23 +32,23 @@
       </el-menu-item-group>
 
       <el-menu-item-group title="实验室">
-        <el-menu-item index="/labs/linux">
+        <el-menu-item index="/labs/his-server">
           <el-icon><Monitor /></el-icon>
           <span>Linux 实验室</span>
         </el-menu-item>
-        <el-menu-item index="/labs/network">
+        <el-menu-item index="/labs/network-lab">
           <el-icon><Connection /></el-icon>
           <span>网络实验室</span>
         </el-menu-item>
-        <el-menu-item index="/labs/database">
+        <el-menu-item index="/labs/mysql-server">
           <el-icon><Coin /></el-icon>
           <span>数据库实验室</span>
         </el-menu-item>
-        <el-menu-item index="/labs/java">
+        <el-menu-item index="/labs/java-server">
           <el-icon><CoffeeCup /></el-icon>
           <span>Java 应用运维</span>
         </el-menu-item>
-        <el-menu-item index="/labs/docker">
+        <el-menu-item index="/labs/docker-host">
           <el-icon><Box /></el-icon>
           <span>Docker 实验室</span>
         </el-menu-item>
@@ -79,6 +79,21 @@
           <span>学习评估</span>
         </el-menu-item>
       </el-menu-item-group>
+
+      <el-menu-item-group title="运维中心">
+        <el-menu-item index="/tickets">
+          <el-icon><Tickets /></el-icon>
+          <span>运维工单</span>
+        </el-menu-item>
+        <el-menu-item index="/logs">
+          <el-icon><Document /></el-icon>
+          <span>日志中心</span>
+        </el-menu-item>
+        <el-menu-item v-if="isAdmin" index="/admin">
+          <el-icon><Setting /></el-icon>
+          <span>后台管理</span>
+        </el-menu-item>
+      </el-menu-item-group>
     </el-menu>
   </div>
 </template>
@@ -86,9 +101,12 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
+import { useUserStore } from '@/stores/user'
 
 const route = useRoute()
+const userStore = useUserStore()
 const activeMenu = computed(() => route.path)
+const isAdmin = computed(() => userStore.user?.role === 'ADMIN')
 </script>
 
 <style scoped>

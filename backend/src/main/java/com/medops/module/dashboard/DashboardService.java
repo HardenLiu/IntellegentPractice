@@ -7,6 +7,8 @@ import com.medops.entity.SysUser;
 import com.medops.mapper.SysUserMapper;
 import com.medops.module.learning.LearningService;
 import com.medops.module.learning.PathProgress;
+import com.medops.module.lab.sim.SimulatedSystem;
+import com.medops.module.monitoring.HospitalStateProvider;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
@@ -22,6 +24,7 @@ public class DashboardService {
 
     private final LearningService learningService;
     private final SysUserMapper sysUserMapper;
+    private final HospitalStateProvider hospitalStateProvider;
 
     public DashboardResponse dashboard() {
         Long userId = SecurityUtils.getCurrentUserId();
@@ -79,15 +82,26 @@ public class DashboardService {
     }
 
     private List<HospitalSystem> buildHospitalSystems() {
-        // Phase1 模拟快照；Phase4 接入真实拓扑与 Phase6 监控数据
-        return List.of(
-                new HospitalSystem("HIS", "医院信息系统 HIS", "RUNNING", true),
-                new HospitalSystem("EMR", "电子病历 EMR", "RUNNING", true),
-                new HospitalSystem("LIS", "检验信息系统 LIS", "RUNNING", true),
-                new HospitalSystem("PACS", "医学影像 PACS", "RUNNING", true),
-                new HospitalSystem("RIS", "放射信息系统 RIS", "RUNNING", true),
-                new HospitalSystem("DB", "核心数据库 MySQL", "RUNNING", true)
-        );
+        Long userId = SecurityUtils.getCurrentUserId();
+        SimulatedSystem state = hospitalStateProvider.getHospitalState(userId);
+        List<HospitalSystem> systems = new ArrayList<>();
+        systems.add(system(state, "HIS", "医院信息系统 HIS", "his-service"));
+        systems.add(system(state, "EMR", "电子病历 EMR", "emr-service"));
+        systems.add(system(state, "LIS", "检验信息系统 LIS", "lis-service"));
+        systems.add(system(state, "PACS", "医学影像 PACS", "pacs-service"));
+        systems.add(system(state, "RIS", "放射信息系统 RIS", "ris-service"));
+        systems.add(system(state, "DB", "核心数据库 MySQL", "mysql"));
+        return systems;
+    }
+
+    private HospitalSystem system(SimulatedSystem state, String code, String name, String service) {
+        String health = state.serviceHealth(service);
+        String status = switch (health) {
+            case "healthy" -> "RUNNING";
+            case "stopped" -> "STOPPED";
+            default -> "DEGRADED";
+        };
+        return new HospitalSystem(code, name, status, true);
     }
 
     private List<String> buildSuggestions(List<PathProgress> paths, int completedModules, int totalModules) {

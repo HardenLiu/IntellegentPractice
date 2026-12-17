@@ -7,16 +7,23 @@ import com.medops.common.exception.BusinessException;
 import com.medops.entity.LabEnvironment;
 import com.medops.entity.LabOperationRecord;
 import com.medops.entity.LabSession;
+import com.medops.entity.LabSnapshot;
 import com.medops.entity.LabTask;
 import com.medops.mapper.LabEnvironmentMapper;
 import com.medops.mapper.LabOperationRecordMapper;
 import com.medops.mapper.LabSessionMapper;
+import com.medops.mapper.LabSnapshotMapper;
 import com.medops.mapper.LabTaskMapper;
 import com.medops.module.lab.dto.EnvironmentResponse;
 import com.medops.module.lab.dto.OperationResponse;
+import com.medops.module.lab.dto.ScoreDetail;
+import com.medops.module.lab.dto.ServerStateResponse;
 import com.medops.module.lab.dto.SessionResponse;
+import com.medops.module.lab.dto.SnapshotResponse;
 import com.medops.module.lab.dto.StartSessionRequest;
 import com.medops.module.lab.dto.TaskResponse;
+import com.medops.module.lab.sim.SimulatedSystem;
+import com.medops.module.lab.sim.VirtualServiceManager;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -29,7 +36,7 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * 实验室服务：环境 / 任务 / 会话 / 操作记录。
+ * 实验室服务：三环境、任务、会话、状态驱动评分、快照/恢复/重置。
  */
 @Slf4j
 @Service
@@ -43,9 +50,11 @@ public class LabService {
     private final LabTaskMapper taskMapper;
     private final LabSessionMapper sessionMapper;
     private final LabOperationRecordMapper operationMapper;
+    private final LabSnapshotMapper snapshotMapper;
+    private final SessionStateStore stateStore;
     private final ObjectMapper objectMapper;
 
-    // ---------- 环境与任务 ----------
+    // ---------------- 环境与任务 ----------------
 
     public List<EnvironmentResponse> listEnvironments() {
         List<LabEnvironment> envs = environmentMapper.selectList(
@@ -55,7 +64,8 @@ public class LabService {
             long taskCount = taskMapper.selectCount(
                     new LambdaQueryWrapper<LabTask>().eq(LabTask::getEnvironmentId, env.getId()));
             result.add(new EnvironmentResponse(env.getId(), env.getName(), env.getCode(),
-                    env.getType(), env.getDescription(), taskCount));
+                    env.getType(), env.getDescription(), env.getHostname(), env.getIp(),
+                    env.getOs(), env.getCpu(), env.getMemoryMb(), env.getDiskMb(), taskCount));
         }
         return result;
     }
@@ -68,18 +78,13 @@ public class LabService {
         return tasks.stream().map(this::toTaskResponse).toList();
     }
 
-    public TaskResponse getTask(Long taskId) {
-        LabTask task = requireTask(taskId);
-        return toTaskResponse(task);
-    }
-
     private TaskResponse toTaskResponse(LabTask task) {
         return new TaskResponse(task.getId(), task.getEnvironmentId(), task.getTitle(),
-                task.getDescription(), task.getObjective(), task.getScore(),
-                task.getDifficultyLevel(), task.getSortOrder());
+                task.getDescription(), task.getObjective(), task.getBackground(), task.getSymptom(),
+                task.getHints(), task.getScore(), task.getDifficultyLevel(), task.getSortOrder());
     }
 
-    // ---------- 会话 ----------
+    // ---------------- 会话 ----------------
 
     @Transactional
     public SessionResponse startSession(Long userId, StartSessionRequest request) {
@@ -90,11 +95,16 @@ public class LabService {
         if (env == null) {
             throw BusinessException.notFound("实验环境不存在");
         }
+        LabTask task = null;
         if (request.taskId() != null) {
-            LabTask task = taskMapper.selectById(request.taskId());
+            task = taskMapper.selectById(request.taskId());
             if (task == null || !task.getEnvironmentId().equals(request.environmentId())) {
                 throw new BusinessException("任务与环境不匹配");
             }
+        }
+        SimulatedSystem state = SimulatedSystem.create(env.getCode());
+        if (task != null) {
+            FaultInjector.apply(state, task.getInitialState(), objectMapper);
         }
         LabSession session = new LabSession();
         session.setUserId(userId);
@@ -102,7 +112,9 @@ public class LabService {
         session.setTaskId(request.taskId());
         session.setStatus(STATUS_RUNNING);
         session.setStartedAt(LocalDateTime.now());
+        session.setStateJson(serialize(state));
         sessionMapper.insert(session);
+        stateStore.put(session.getId(), state);
         return toSessionResponse(session);
     }
 
@@ -117,14 +129,36 @@ public class LabService {
     }
 
     @Transactional
-    public SessionResponse finishSession(Long userId, Long sessionId) {
+    public ScoreDetail finishSession(Long userId, Long sessionId) {
         LabSession session = requireSession(sessionId, userId);
-        if (STATUS_COMPLETED.equals(session.getStatus())) {
-            return toSessionResponse(session);
+        SimulatedSystem state = getSessionState(userId, sessionId);
+        ScoreDetail detail = computeScoreDetail(session, state);
+        if (!STATUS_COMPLETED.equals(session.getStatus())) {
+            session.setStatus(STATUS_COMPLETED);
+            session.setEndedAt(LocalDateTime.now());
+            session.setScore(detail.score());
+            session.setStateJson(serialize(state));
+            sessionMapper.updateById(session);
         }
-        session.setStatus(STATUS_COMPLETED);
-        session.setEndedAt(LocalDateTime.now());
-        session.setScore(computeScore(session));
+        return detail;
+    }
+
+    public ScoreDetail getScoreDetail(Long userId, Long sessionId) {
+        LabSession session = requireSession(sessionId, userId);
+        return computeScoreDetail(session, getSessionState(userId, sessionId));
+    }
+
+    @Transactional
+    public SessionResponse resetSession(Long userId, Long sessionId) {
+        LabSession session = requireSession(sessionId, userId);
+        LabEnvironment env = environmentMapper.selectById(session.getEnvironmentId());
+        LabTask task = session.getTaskId() == null ? null : taskMapper.selectById(session.getTaskId());
+        SimulatedSystem state = SimulatedSystem.create(env.getCode());
+        if (task != null) {
+            FaultInjector.apply(state, task.getInitialState(), objectMapper);
+        }
+        stateStore.put(sessionId, state);
+        session.setStateJson(serialize(state));
         sessionMapper.updateById(session);
         return toSessionResponse(session);
     }
@@ -140,7 +174,98 @@ public class LabService {
                 r.getIsCorrect() == null ? 0 : r.getIsCorrect(), r.getCreatedAt())).toList();
     }
 
-    // ---------- 操作记录（供终端调用） ----------
+    // ---------------- 状态（供 WebSocket 与前端） ----------------
+
+    public SimulatedSystem getSessionState(Long userId, Long sessionId) {
+        LabSession session = requireSession(sessionId, userId);
+        SimulatedSystem state = stateStore.get(sessionId);
+        if (state == null) {
+            state = deserialize(session.getStateJson());
+            if (state != null) {
+                stateStore.put(sessionId, state);
+            }
+        }
+        return state;
+    }
+
+    public void saveState(Long userId, Long sessionId) {
+        SimulatedSystem state = stateStore.get(sessionId);
+        if (state == null) {
+            return;
+        }
+        LabSession session = sessionMapper.selectById(sessionId);
+        if (session == null || !session.getUserId().equals(userId)) {
+            return;
+        }
+        session.setStateJson(serialize(state));
+        sessionMapper.updateById(session);
+    }
+
+    public ServerStateResponse getServerState(Long userId, Long sessionId) {
+        LabSession session = requireSession(sessionId, userId);
+        SimulatedSystem state = getSessionState(userId, sessionId);
+        LabEnvironment env = environmentMapper.selectById(session.getEnvironmentId());
+        if (state == null) {
+            throw new BusinessException("会话状态不存在");
+        }
+        List<ServerStateResponse.ServiceStateResponse> services = new ArrayList<>();
+        for (VirtualServiceManager.ServiceState st : state.getServices().list()) {
+            services.add(new ServerStateResponse.ServiceStateResponse(st.getName(), st.getDescription(),
+                    st.isRunning(), st.isEnabled(), state.serviceHealth(st.getName()), new ArrayList<>(st.getPorts())));
+        }
+        return new ServerStateResponse(env.getName(), env.getCode(), state.hostname(), state.primaryIp(),
+                env.getOs() == null ? "Ubuntu Server 24.04" : env.getOs(),
+                state.getResources().getCpuCount(), round1(state.cpuUsagePercent()),
+                state.memTotalMb(), round1(state.memUsedMb()), state.diskTotalMb(), state.diskUsedMb(),
+                state.currentUser(), state.getCwd(), services, state.listeningPorts());
+    }
+
+    // ---------------- 快照 ----------------
+
+    @Transactional
+    public SnapshotResponse createSnapshot(Long userId, Long sessionId, String name) {
+        requireSession(sessionId, userId);
+        SimulatedSystem state = getSessionState(userId, sessionId);
+        if (state == null) {
+            throw new BusinessException("会话状态不存在");
+        }
+        LabSnapshot snap = new LabSnapshot();
+        snap.setSessionId(sessionId);
+        snap.setUserId(userId);
+        snap.setName(name == null || name.isBlank() ? "快照 " + LocalDateTime.now() : name);
+        snap.setStateJson(serialize(state));
+        snap.setCreatedAt(LocalDateTime.now());
+        snapshotMapper.insert(snap);
+        return new SnapshotResponse(snap.getId(), snap.getName(), snap.getCreatedAt());
+    }
+
+    public List<SnapshotResponse> listSnapshots(Long userId, Long sessionId) {
+        requireSession(sessionId, userId);
+        List<LabSnapshot> snaps = snapshotMapper.selectList(
+                new LambdaQueryWrapper<LabSnapshot>()
+                        .eq(LabSnapshot::getSessionId, sessionId)
+                        .orderByAsc(LabSnapshot::getId));
+        return snaps.stream().map(s -> new SnapshotResponse(s.getId(), s.getName(), s.getCreatedAt())).toList();
+    }
+
+    @Transactional
+    public void restoreSnapshot(Long userId, Long sessionId, Long snapshotId) {
+        requireSession(sessionId, userId);
+        LabSnapshot snap = snapshotMapper.selectById(snapshotId);
+        if (snap == null || !snap.getSessionId().equals(sessionId)) {
+            throw BusinessException.notFound("快照不存在");
+        }
+        SimulatedSystem state = deserialize(snap.getStateJson());
+        if (state == null) {
+            throw new BusinessException("快照状态损坏，无法恢复");
+        }
+        stateStore.put(sessionId, state);
+        LabSession session = sessionMapper.selectById(sessionId);
+        session.setStateJson(snap.getStateJson());
+        sessionMapper.updateById(session);
+    }
+
+    // ---------------- 操作记录（供终端调用） ----------------
 
     public void recordOperation(Long sessionId, Long userId, String command, String output, int exitCode) {
         if (sessionId == null) {
@@ -161,7 +286,60 @@ public class LabService {
         operationMapper.insert(record);
     }
 
-    // ---------- 内部工具 ----------
+    // ---------------- 评分 ----------------
+
+    private ScoreDetail computeScoreDetail(LabSession session, SimulatedSystem state) {
+        if (session.getTaskId() == null || state == null) {
+            return new ScoreDetail(0, true, 0, 0, 0, 0, 0, 0, 0, 0, List.of(), null);
+        }
+        LabTask task = taskMapper.selectById(session.getTaskId());
+        if (task == null) {
+            return new ScoreDetail(0, true, 0, 0, 0, 0, 0, 0, 0, 0, List.of(), null);
+        }
+        List<String> expected = parseList(task.getExpectedCommands());
+        List<String> diagnosis = parseList(task.getDiagnosisCommands());
+        List<String> verify = parseList(task.getVerifyCommands());
+        List<ConditionEvaluator.ConditionResult> conditions =
+                ConditionEvaluator.evaluate(state, task.getTargetState(), objectMapper);
+
+        List<LabOperationRecord> records = operationMapper.selectList(
+                new LambdaQueryWrapper<LabOperationRecord>().eq(LabOperationRecord::getSessionId, session.getId()));
+        Set<String> mExp = new HashSet<>();
+        Set<String> mDiag = new HashSet<>();
+        Set<String> mVer = new HashSet<>();
+        for (LabOperationRecord r : records) {
+            String cmd = r.getCommand() == null ? "" : r.getCommand();
+            for (String e : expected) {
+                if (matches(e, cmd)) {
+                    mExp.add(e);
+                }
+            }
+            for (String d : diagnosis) {
+                if (matches(d, cmd)) {
+                    mDiag.add(d);
+                }
+            }
+            for (String v : verify) {
+                if (matches(v, cmd)) {
+                    mVer.add(v);
+                }
+            }
+        }
+
+        int stateMet = (int) conditions.stream().filter(c -> c.met).count();
+        int stateTotal = conditions.size();
+        double stateRatio = stateTotal == 0 ? 1.0 : stateMet / (double) stateTotal;
+        double opRatio = expected.isEmpty() ? 1.0 : mExp.size() / (double) expected.size();
+        double diagRatio = diagnosis.isEmpty() ? 1.0 : mDiag.size() / (double) diagnosis.size();
+        double verRatio = verify.isEmpty() ? 1.0 : mVer.size() / (double) verify.size();
+        double ratio = 0.4 * stateRatio + 0.3 * opRatio + 0.2 * diagRatio + 0.1 * verRatio;
+        int score = (int) Math.round(task.getScore() * ratio);
+        boolean completed = stateTotal == 0 || stateMet == stateTotal;
+        List<String> unmet = conditions.stream().filter(c -> !c.met).map(c -> c.description).toList();
+        return new ScoreDetail(score, completed, stateMet, stateTotal,
+                mExp.size(), expected.size(), mDiag.size(), diagnosis.size(), mVer.size(), verify.size(),
+                unmet, task.getSolution());
+    }
 
     private int computeCorrect(LabSession session, String command) {
         if (session.getTaskId() == null) {
@@ -171,58 +349,67 @@ public class LabService {
         if (task == null) {
             return 0;
         }
-        for (String expected : parseExpected(task.getExpectedCommands())) {
-            if (matches(expected, command)) {
+        for (String e : parseList(task.getExpectedCommands())) {
+            if (matches(e, command)) {
+                return 1;
+            }
+        }
+        for (String d : parseList(task.getDiagnosisCommands())) {
+            if (matches(d, command)) {
+                return 1;
+            }
+        }
+        for (String v : parseList(task.getVerifyCommands())) {
+            if (matches(v, command)) {
                 return 1;
             }
         }
         return 0;
     }
 
-    private Integer computeScore(LabSession session) {
-        if (session.getTaskId() == null) {
-            return null;
-        }
-        LabTask task = taskMapper.selectById(session.getTaskId());
-        if (task == null) {
-            return null;
-        }
-        List<String> expected = parseExpected(task.getExpectedCommands());
-        if (expected.isEmpty()) {
-            return task.getScore();
-        }
-        List<LabOperationRecord> records = operationMapper.selectList(
-                new LambdaQueryWrapper<LabOperationRecord>().eq(LabOperationRecord::getSessionId, session.getId()));
-        Set<String> matched = new HashSet<>();
-        for (LabOperationRecord record : records) {
-            for (String exp : expected) {
-                if (matches(exp, record.getCommand())) {
-                    matched.add(exp);
-                }
-            }
-        }
-        return (int) Math.round(task.getScore() * matched.size() / (double) expected.size());
-    }
-
     private boolean matches(String expected, String actual) {
         String cmd = actual == null ? "" : actual.trim();
         String exp = expected == null ? "" : expected.trim();
-        // 允许省略可选参数/标志：双向前缀匹配
         return cmd.equals(exp) || cmd.startsWith(exp + " ") || exp.startsWith(cmd + " ");
     }
 
-    private List<String> parseExpected(String expectedCommands) {
-        if (expectedCommands == null || expectedCommands.isBlank()) {
+    private List<String> parseList(String json) {
+        if (json == null || json.isBlank()) {
             return List.of();
         }
         try {
-            return objectMapper.readValue(expectedCommands, new TypeReference<List<String>>() {
+            return objectMapper.readValue(json, new TypeReference<List<String>>() {
             });
         } catch (Exception e) {
-            log.warn("解析 expected_commands 失败: {}", expectedCommands);
+            log.warn("解析命令列表失败: {}", json);
             return List.of();
         }
     }
+
+    // ---------------- 序列化 ----------------
+
+    private String serialize(SimulatedSystem sys) {
+        try {
+            return objectMapper.writeValueAsString(sys);
+        } catch (Exception e) {
+            log.warn("序列化会话状态失败: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    private SimulatedSystem deserialize(String json) {
+        if (json == null || json.isBlank()) {
+            return null;
+        }
+        try {
+            return objectMapper.readValue(json, SimulatedSystem.class);
+        } catch (Exception e) {
+            log.warn("反序列化会话状态失败: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    // ---------------- 工具 ----------------
 
     private LabSession requireSession(Long sessionId, Long userId) {
         LabSession session = sessionMapper.selectById(sessionId);
@@ -233,14 +420,6 @@ public class LabService {
             throw BusinessException.forbidden("无权访问该会话");
         }
         return session;
-    }
-
-    private LabTask requireTask(Long taskId) {
-        LabTask task = taskMapper.selectById(taskId);
-        if (task == null) {
-            throw BusinessException.notFound("实验任务不存在");
-        }
-        return task;
     }
 
     private SessionResponse toSessionResponse(LabSession session) {
@@ -259,6 +438,10 @@ public class LabService {
         return new SessionResponse(session.getId(), session.getEnvironmentId(), envName,
                 session.getTaskId(), taskTitle, session.getStatus(), session.getStartedAt(),
                 session.getEndedAt(), session.getScore());
+    }
+
+    private double round1(double v) {
+        return Math.round(v * 10.0) / 10.0;
     }
 
     private String truncate(String value, int max) {

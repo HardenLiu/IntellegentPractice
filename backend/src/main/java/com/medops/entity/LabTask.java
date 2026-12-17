@@ -16,4 +16,12 @@ public class LabTask extends BaseEntity {
     private Integer score;
     private String difficultyLevel;
     private Integer sortOrder;
+    private String background;
+    private String symptom;
+    private String initialState;
+    private String targetState;
+    private String hints;
+    private String solution;
+    private String diagnosisCommands;
+    private String verifyCommands;
 }

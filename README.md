@@ -2,7 +2,7 @@
 
 一个面向智慧医疗运维工程师的 **学习、实操、故障模拟与面试训练** Web 平台。用户通过浏览器即可模拟医院信息化运维环境，学习 Linux、网络、数据库、Java 应用、Docker、监控、医疗信息系统、安全运维与故障应急处理。
 
-> 当前进度：**第二阶段（Linux 命令模拟器与交互式终端）已完成；第一阶段（项目骨架 + 认证 + 学习首页 + 知识库 + 学习路线）已完成并通过测试。**
+> 当前进度：**Phase 1（项目骨架 + 认证 + 学习首页 + 知识库 + 学习路线）与 Phase 2（Linux 命令模拟器与交互式终端）已完成并通过测试。** Phase 2 已升级为状态驱动的完整 V1.0：三台医疗服务器环境（HIS / LIS / PACS）、15 个实验任务、58 个模拟命令、状态快照与恢复、状态驱动评分。
 
 ## 技术栈
 
@@ -88,19 +88,39 @@ Flyway 管理数据库版本，共 17 张表：
 `simulation_scenario`、`simulation_instance`、`simulation_event`、
 `interview_question`、`exam_record`、`user_answer_record`、`user_ability_score`、`user_error_record`。
 
-种子数据：7 条学习路线、21 个模块、8 个 Linux 知识点、6 道面试题。
+种子数据：7 条学习路线、21 个模块、8 个 Linux 知识点、6 道面试题、3 个实验室环境（HIS / LIS / PACS 服务器）、15 个实验任务。
 
 ## 功能规划与进度
 
 | 阶段 | 内容 | 状态 |
 | --- | --- | --- |
 | Phase 1 | 项目骨架、认证、学习首页、知识库、学习路线、数据库设计 | ✅ 已完成 |
-| Phase 2 | Linux 命令模拟器与交互式终端 | ✅ 已完成 |
+| Phase 2 | Linux 命令模拟器与交互式终端（三服务器环境、15 任务、状态驱动评分） | ✅ 已完成 |
 | Phase 3 | 网络 / MySQL / Java / Docker 训练模块 | ⏳ 待开发 |
 | Phase 4 | 智慧医疗知识中心与医院系统拓扑 | ⏳ 待开发 |
 | Phase 5 | 故障模拟引擎与 20+ 故障场景 | ⏳ 待开发 |
 | Phase 6 | 监控中心、面试题库、学习报告 | ⏳ 待开发 |
 | Phase 7 | 测试完善、部署、文档、整体验收 | ⏳ 待开发 |
+
+## Linux 实验室（Phase 2）
+
+### 三台医疗服务器环境
+
+| 环境 | code | 主机名 | IP | 服务 |
+| --- | --- | --- | --- | --- |
+| HIS 综合业务服务器 | his-server | his-server | 192.168.10.10 | nginx、mysql、his-service、java、ssh、cron |
+| LIS 检验服务器 | lis-server | lis-server | 192.168.10.20 | nginx、lis-service、interface-service、java、ssh、cron |
+| PACS 影像服务器 | pacs-server | pacs-server | 192.168.10.30 | nginx、pacs-service、dicom-service、storage-service、ssh、cron |
+
+### 核心能力
+
+- **状态驱动模拟**：统一的 `SimulatedSystem` 状态模型（虚拟文件系统、用户、进程、服务、资源、网络、日志），所有命令共享并修改同一份状态；服务停止会联动关闭端口、终止进程、使依赖服务降级。
+- **58 个模拟命令**：文件与目录、文本处理、用户与权限（sudo/su/chmod/chown）、系统与资源（top/ps/free/df）、服务管理（systemctl/journalctl）、网络（ip/ss/ping/curl/nslookup）等；支持管道 `|`、重定向 `>`/`>>`、单双引号。
+- **安全隔离**：命令仅由模拟引擎解释，绝不调用宿主机 Shell；路径穿越、权限均按虚拟用户与文件 mode 判定。
+- **15 个实验任务**：从入门到高级，覆盖文件操作、用户权限、日志分析、CPU/内存/磁盘故障、Nginx/MySQL 故障、HIS 依赖数据库、Java 进程、LIS 接口、PACS 存储、网络与综合故障。
+- **状态驱动评分**：完成任务的核心是达到目标状态（服务恢复、端口监听、进程停止、文件清理），而非机械输入命令；评分 = 最终状态 40% + 处理操作 30% + 故障定位 20% + 验证 10%。
+- **快照与恢复**：可随时保存当前系统状态快照、恢复到历史状态、一键重置环境。
+- **前端交互**：实时资源指标（CPU / 内存 / 磁盘）、服务状态列表、任务背景/现象/提示、评分结果与参考解析、三服务器切换。
 
 ## 测试
 

@@ -9,6 +9,9 @@ public record TaskResponse(
         String title,
         String description,
         String objective,
+        String background,
+        String symptom,
+        String hints,
         int score,
         String difficultyLevel,
         int sortOrder) {

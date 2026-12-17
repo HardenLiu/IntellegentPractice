@@ -17,4 +17,5 @@ public class LabSession extends BaseEntity {
     private LocalDateTime startedAt;
     private LocalDateTime endedAt;
     private Integer score;
+    private String stateJson;
 }

@@ -9,5 +9,11 @@ public record EnvironmentResponse(
         String code,
         String type,
         String description,
+        String hostname,
+        String ip,
+        String os,
+        Integer cpu,
+        Long memoryMb,
+        Long diskMb,
         long taskCount) {
 }

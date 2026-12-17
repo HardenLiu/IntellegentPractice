@@ -1,720 +1,1455 @@
 package com.medops.module.lab.sim;
 
 import java.time.LocalDateTime;
-import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 /**
- * Linux 命令模拟引擎：解析命令并分派到对应的模拟处理器。
- * 仅运行受限模拟命令，绝不执行宿主机 Shell。
+ * Linux 命令模拟引擎：解析并执行受限模拟命令，绝不调用宿主机 Shell。
+ * 所有命令操作统一的 {@link SimulatedSystem} 状态。
  */
 public class LinuxCommandEngine {
 
     @FunctionalInterface
-    public interface CommandHandler {
-        CommandResult execute(String[] args, SimulatedSystem sys);
+    public interface Handler {
+        CommandResult run(String[] args, String stdin, SimulatedSystem sys);
     }
 
-    private static final DateTimeFormatter LS_DATE =
-            DateTimeFormatter.ofPattern("MMM dd HH:mm", Locale.ENGLISH);
-    private static final DateTimeFormatter DATE_FMT =
-            DateTimeFormatter.ofPattern("EEE MMM dd HH:mm:ss z yyyy", Locale.ENGLISH)
-                    .withZone(ZoneId.of("Asia/Shanghai"));
+    private final Map<String, Handler> handlers = new LinkedHashMap<>();
 
-    private final Map<String, CommandHandler> handlers = new LinkedHashMap<>();
+    private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("EEE MMM dd HH:mm:ss yyyy");
 
     public LinuxCommandEngine() {
-        register("pwd", this::pwd);
-        register("ls", this::ls);
-        register("cd", this::cd);
-        register("mkdir", this::mkdir);
-        register("rmdir", this::rmdir);
-        register("touch", this::touch);
-        register("rm", this::rm);
-        register("cat", this::cat);
-        register("echo", this::echo);
-        register("cp", this::cp);
-        register("mv", this::mv);
-        register("chmod", this::chmod);
-        register("ps", this::ps);
-        register("top", this::top);
-        register("df", this::df);
-        register("free", this::free);
-        register("uname", this::uname);
-        register("whoami", this::whoami);
-        register("hostname", this::hostname);
-        register("date", this::date);
-        register("history", this::history);
-        register("systemctl", this::systemctl);
-        register("journalctl", this::journalctl);
-        register("clear", this::clear);
-        register("help", this::help);
+        registerFileCommands();
+        registerTextCommands();
+        registerMore();
     }
 
-    private void register(String name, CommandHandler handler) {
-        handlers.put(name, handler);
+    /** 命令错误（转换为 exitCode!=0 的结果）。 */
+    private static final class CmdError extends RuntimeException {
+        CmdError(String msg) {
+            super(msg);
+        }
     }
 
-    public List<String> supportedCommands() {
+    private void register(String name, Handler h) {
+        handlers.put(name, h);
+    }
+
+    public List<String> commandNames() {
         return new ArrayList<>(handlers.keySet());
     }
 
-    public CommandResult execute(String commandLine, SimulatedSystem sys) {
-        String trimmed = commandLine.trim();
+    public CommandResult execute(String line, SimulatedSystem sys) {
+        String trimmed = line == null ? "" : line.trim();
         if (trimmed.isEmpty()) {
             return CommandResult.ok("");
         }
         sys.recordHistory(trimmed);
-        List<String> tokens = tokenize(trimmed);
-        String cmd = tokens.get(0);
-        String[] args = tokens.subList(1, tokens.size()).toArray(new String[0]);
-        CommandHandler handler = handlers.get(cmd);
-        if (handler == null) {
+        LinuxCommandParser.ParsedLine parsed = LinuxCommandParser.parse(trimmed);
+        String stdin = null;
+        String result = "";
+        int lastExit = 0;
+        for (LinuxCommandParser.Segment seg : parsed.getSegments()) {
+            List<String> argv = seg.getArgv();
+            if (argv.isEmpty()) {
+                continue;
+            }
+            CommandResult r = dispatch(argv, stdin, sys);
+            lastExit = r.exitCode();
+            String out = r.output() == null ? "" : r.output();
+            if (seg.getRedirectOp() != null) {
+                CommandResult rr = applyRedirect(out, seg, sys);
+                if (rr.exitCode() != 0) {
+                    return rr;
+                }
+                result = "";
+                stdin = "";
+            } else {
+                result = out;
+                stdin = out;
+            }
+        }
+        return new CommandResult(result, lastExit);
+    }
+
+    private CommandResult dispatch(List<String> argv, String stdin, SimulatedSystem sys) {
+        String cmd = argv.get(0);
+        Handler h = handlers.get(cmd);
+        if (h == null) {
             return CommandResult.error("bash: " + cmd + ": command not found");
         }
-        return handler.execute(args, sys);
+        String[] args = argv.subList(1, argv.size()).toArray(new String[0]);
+        try {
+            return h.run(args, stdin, sys);
+        } catch (CmdError e) {
+            return CommandResult.error(e.getMessage());
+        }
     }
 
-    // ---------- 基础命令 ----------
-
-    private CommandResult pwd(String[] args, SimulatedSystem sys) {
-        return CommandResult.ok(sys.getCwd());
-    }
-
-    private CommandResult whoami(String[] args, SimulatedSystem sys) {
-        return CommandResult.ok(sys.getUser());
-    }
-
-    private CommandResult hostname(String[] args, SimulatedSystem sys) {
-        return CommandResult.ok(sys.getHostname());
-    }
-
-    private CommandResult date(String[] args, SimulatedSystem sys) {
-        return CommandResult.ok(DATE_FMT.format(LocalDateTime.now()));
-    }
-
-    private CommandResult uname(String[] args, SimulatedSystem sys) {
-        if (args.length == 0 || !args[0].startsWith("-")) {
-            return CommandResult.ok("Linux");
+    private CommandResult applyRedirect(String out, LinuxCommandParser.Segment seg, SimulatedSystem sys) {
+        String target = seg.getRedirectTarget();
+        if (target == null) {
+            return CommandResult.error("bash: syntax error near unexpected token '" + seg.getRedirectOp() + "'");
         }
-        String opts = args[0];
-        if (opts.contains("a")) {
-            return CommandResult.ok("Linux " + sys.getHostname()
-                    + " 5.15.0-101-generic #101-Ubuntu SMP x86_64 GNU/Linux");
-        }
-        StringBuilder sb = new StringBuilder();
-        if (opts.contains("s")) {
-            sb.append("Linux ");
-        }
-        if (opts.contains("n")) {
-            sb.append(sys.getHostname()).append(' ');
-        }
-        if (opts.contains("r")) {
-            sb.append("5.15.0-101-generic ");
-        }
-        if (opts.contains("m")) {
-            sb.append("x86_64 ");
-        }
-        return CommandResult.ok(sb.toString().trim());
-    }
-
-    private CommandResult clear(String[] args, SimulatedSystem sys) {
-        return CommandResult.ok("");
-    }
-
-    private CommandResult help(String[] args, SimulatedSystem sys) {
-        String[] names = {"pwd", "ls", "cd", "mkdir", "rmdir", "touch", "rm", "cat",
-                "echo", "cp", "mv", "chmod", "ps", "top", "df", "free", "uname",
-                "whoami", "hostname", "date", "history", "systemctl", "journalctl", "help", "clear"};
-        String[] desc = {"显示当前目录", "列出目录内容", "切换目录", "创建目录", "删除空目录",
-                "创建空文件", "删除文件/目录", "查看文件内容", "输出文本", "复制文件", "移动/重命名",
-                "修改权限", "查看进程", "查看资源占用", "查看磁盘", "查看内存", "查看系统信息",
-                "当前用户", "主机名", "当前时间", "命令历史", "服务管理", "查看日志", "帮助", "清屏"};
-        StringBuilder sb = new StringBuilder("MedOps 模拟终端可用命令：\n");
-        for (int i = 0; i < names.length; i++) {
-            sb.append(String.format("  %-12s %s%n", names[i], desc[i]));
-        }
-        return CommandResult.ok(sb.toString());
-    }
-
-    // ---------- 文件系统命令 ----------
-
-    private CommandResult ls(String[] args, SimulatedSystem sys) {
-        boolean longFmt = false;
-        boolean all = false;
-        List<String> paths = new ArrayList<>();
-        for (String arg : args) {
-            if (arg.startsWith("-") && arg.length() > 1) {
-                if (arg.contains("l")) {
-                    longFmt = true;
-                }
-                if (arg.contains("a")) {
-                    all = true;
-                }
-            } else {
-                paths.add(arg);
-            }
-        }
-        if (paths.isEmpty()) {
-            paths.add(sys.getCwd());
-        }
-
-        StringBuilder sb = new StringBuilder();
-        boolean multiple = paths.size() > 1;
-        for (String path : paths) {
-            VfsNode node = sys.resolve(path);
-            if (node == null) {
-                sb.append("ls: cannot access '").append(path)
-                        .append("': No such file or directory\n");
-                continue;
-            }
-            if (multiple) {
-                sb.append(path).append(":\n");
-            }
-            if (!node.isDirectory()) {
-                sb.append(renderEntry(node, longFmt)).append('\n');
-                continue;
-            }
-            List<VfsNode> children = new ArrayList<>(node.getChildren().values());
-            if (longFmt) {
-                sb.append("total ").append(children.size()).append('\n');
-            }
-            for (VfsNode child : children) {
-                if (!all && child.getName().startsWith(".")) {
-                    continue;
-                }
-                sb.append(renderEntry(child, longFmt)).append('\n');
-            }
-        }
-        return CommandResult.ok(sb.toString());
-    }
-
-    private String renderEntry(VfsNode node, boolean longFmt) {
-        if (!longFmt) {
-            return node.getName();
-        }
-        return String.format("%s %d %s %s %8d %s %s",
-                node.permissionString(), node.isDirectory() ? 2 : 1,
-                node.getOwner(), node.getGroup(),
-                node.isDirectory() ? 4096 : node.getContent().length(),
-                LS_DATE.format(node.getModifiedAt()), node.getName());
-    }
-
-    private CommandResult cd(String[] args, SimulatedSystem sys) {
-        String target;
-        if (args.length == 0) {
-            target = SimulatedSystem.HOME;
-        } else if ("-".equals(args[0])) {
-            target = sys.getPreviousCwd();
-        } else {
-            target = args[0];
-        }
-        VfsNode node = sys.resolve(target);
-        if (node == null) {
-            return CommandResult.error("bash: cd: " + target + ": No such file or directory");
-        }
-        if (!node.isDirectory()) {
-            return CommandResult.error("bash: cd: " + target + ": Not a directory");
-        }
-        sys.setCwd(sys.absolute(target));
-        return CommandResult.ok("");
-    }
-
-    private CommandResult mkdir(String[] args, SimulatedSystem sys) {
-        if (args.length == 0) {
-            return CommandResult.error("mkdir: missing operand");
-        }
-        StringBuilder sb = new StringBuilder();
-        for (String arg : args) {
-            String abs = sys.absolute(arg);
-            String parentPath = parent(abs);
-            VfsNode parentNode = sys.resolve(parentPath);
-            if (parentNode == null || !parentNode.isDirectory()) {
-                sb.append("mkdir: cannot create directory '").append(arg)
-                        .append("': No such file or directory\n");
-                continue;
-            }
-            String name = basename(abs);
-            if (parentNode.getChild(name) != null) {
-                sb.append("mkdir: cannot create directory '").append(arg)
-                        .append("': File exists\n");
-                continue;
-            }
-            parentNode.addChild(VfsNode.dir(name, 0755));
-        }
-        return sb.length() == 0 ? CommandResult.ok("") : CommandResult.error(sb.toString());
-    }
-
-    private CommandResult rmdir(String[] args, SimulatedSystem sys) {
-        if (args.length == 0) {
-            return CommandResult.error("rmdir: missing operand");
-        }
-        StringBuilder sb = new StringBuilder();
-        for (String arg : args) {
-            VfsNode node = sys.resolve(arg);
-            if (node == null) {
-                sb.append("rmdir: failed to remove '").append(arg)
-                        .append("': No such file or directory\n");
-            } else if (!node.isDirectory()) {
-                sb.append("rmdir: failed to remove '").append(arg)
-                        .append("': Not a directory\n");
-            } else if (!node.getChildren().isEmpty()) {
-                sb.append("rmdir: failed to remove '").append(arg)
-                        .append("': Directory not empty\n");
-            } else {
-                removeFromParent(sys, arg, node);
-            }
-        }
-        return sb.length() == 0 ? CommandResult.ok("") : CommandResult.error(sb.toString());
-    }
-
-    private CommandResult touch(String[] args, SimulatedSystem sys) {
-        if (args.length == 0) {
-            return CommandResult.error("touch: missing file operand");
-        }
-        for (String arg : args) {
-            VfsNode node = sys.resolve(arg);
-            if (node == null) {
-                String abs = sys.absolute(arg);
-                VfsNode parentNode = sys.resolve(parent(abs));
-                if (parentNode == null || !parentNode.isDirectory()) {
-                    return CommandResult.error("touch: cannot touch '" + arg
-                            + "': No such file or directory");
-                }
-                parentNode.addChild(VfsNode.file(basename(abs), "", 0644));
-            } else if (!node.isDirectory()) {
-                node.touch();
-            }
-        }
-        return CommandResult.ok("");
-    }
-
-    private CommandResult rm(String[] args, SimulatedSystem sys) {
-        boolean recursive = false;
-        boolean force = false;
-        List<String> targets = new ArrayList<>();
-        for (String arg : args) {
-            if (arg.startsWith("-")) {
-                if (arg.contains("r")) {
-                    recursive = true;
-                }
-                if (arg.contains("f")) {
-                    force = true;
-                }
-            } else {
-                targets.add(arg);
-            }
-        }
-        StringBuilder sb = new StringBuilder();
-        for (String target : targets) {
-            VfsNode node = sys.resolve(target);
-            if (node == null) {
-                if (!force) {
-                    sb.append("rm: cannot remove '").append(target)
-                            .append("': No such file or directory\n");
-                }
-            } else if (node.isDirectory() && !recursive) {
-                sb.append("rm: cannot remove '").append(target).append("': Is a directory\n");
-            } else {
-                removeFromParent(sys, target, node);
-            }
-        }
-        return sb.length() == 0 ? CommandResult.ok("") : CommandResult.error(sb.toString());
-    }
-
-    private CommandResult cat(String[] args, SimulatedSystem sys) {
-        if (args.length == 0) {
-            return CommandResult.error("cat: missing operand");
-        }
-        StringBuilder sb = new StringBuilder();
-        boolean failed = false;
-        for (String arg : args) {
-            VfsNode node = sys.resolve(arg);
-            if (node == null) {
-                sb.append("cat: ").append(arg).append(": No such file or directory\n");
-                failed = true;
-            } else if (node.isDirectory()) {
-                sb.append("cat: ").append(arg).append(": Is a directory\n");
-                failed = true;
-            } else {
-                sb.append(node.getContent());
-            }
-        }
-        return failed ? CommandResult.error(sb.toString()) : CommandResult.ok(sb.toString());
-    }
-
-    private CommandResult echo(String[] args, SimulatedSystem sys) {
-        int redirect = -1;
-        for (int i = 0; i < args.length; i++) {
-            if (">".equals(args[i]) || ">>".equals(args[i])) {
-                redirect = i;
-                break;
-            }
-        }
-        if (redirect < 0) {
-            return CommandResult.ok(String.join(" ", args));
-        }
-        if (redirect + 1 >= args.length) {
-            return CommandResult.error("bash: syntax error near unexpected token '" + args[redirect] + "'");
-        }
-        boolean append = ">>".equals(args[redirect]);
-        String text = String.join(" ", slice(args, 0, redirect));
-        String filePath = args[redirect + 1];
-        VfsNode file = sys.resolve(filePath);
+        VfsNode file = sys.resolve(target);
         if (file == null) {
-            String abs = sys.absolute(filePath);
-            VfsNode parentNode = sys.resolve(parent(abs));
-            if (parentNode == null || !parentNode.isDirectory()) {
-                return CommandResult.error("bash: " + filePath + ": No such file or directory");
+            VfsNode parent = sys.resolve(sys.parent(target));
+            if (parent == null || !parent.isDirectory()) {
+                return CommandResult.error("bash: " + target + ": No such file or directory");
             }
-            file = VfsNode.file(basename(abs), "", 0644);
-            parentNode.addChild(file);
+            if (!sys.canWrite(parent)) {
+                return CommandResult.error("bash: " + target + ": Permission denied");
+            }
+            file = VfsNode.file(sys.basename(target), "", sys.currentUser(), "root", 0644);
+            parent.addChild(file);
         }
         if (file.isDirectory()) {
-            return CommandResult.error("bash: " + filePath + ": Is a directory");
+            return CommandResult.error("bash: " + target + ": Is a directory");
         }
-        String newContent = append ? file.getContent() + text + "\n" : text + "\n";
-        file.setContent(newContent);
+        if (!sys.canWrite(file)) {
+            return CommandResult.error("bash: " + target + ": Permission denied");
+        }
+        String existing = file.getContent() == null ? "" : file.getContent();
+        file.setContent(">>".equals(seg.getRedirectOp()) ? existing + out : out);
         return CommandResult.ok("");
     }
 
-    private CommandResult cp(String[] args, SimulatedSystem sys) {
-        if (args.length < 2) {
-            return CommandResult.error("cp: missing destination file operand");
+    // ---------------- 通用辅助 ----------------
+
+    private static List<String> linesOf(String s) {
+        if (s == null || s.isEmpty()) {
+            return new ArrayList<>();
         }
-        String dest = args[args.length - 1];
-        List<String> sources = List.of(args).subList(0, args.length - 1);
-        StringBuilder sb = new StringBuilder();
-        for (String src : sources) {
-            VfsNode srcNode = sys.resolve(src);
-            if (srcNode == null) {
-                sb.append("cp: cannot stat '").append(src).append("': No such file or directory\n");
-            } else if (srcNode.isDirectory()) {
-                sb.append("cp: -r not specified; omitting directory '").append(src).append("'\n");
-            } else {
-                VfsNode destNode = sys.resolve(dest);
-                String targetName = destNode != null && destNode.isDirectory() ? basename(src) : basename(dest);
-                VfsNode targetParent = destNode != null && destNode.isDirectory() ? destNode : sys.resolve(parent(sys.absolute(dest)));
-                if (targetParent == null || !targetParent.isDirectory()) {
-                    sb.append("cp: cannot create regular file '").append(dest)
-                            .append("': No such file or directory\n");
-                } else {
-                    VfsNode copy = VfsNode.file(targetName, srcNode.getContent(), srcNode.getMode());
-                    targetParent.addChild(copy);
-                }
-            }
+        List<String> list = new ArrayList<>(Arrays.asList(s.split("\n", -1)));
+        if (!list.isEmpty() && list.get(list.size() - 1).isEmpty()) {
+            list.remove(list.size() - 1);
         }
-        return sb.length() == 0 ? CommandResult.ok("") : CommandResult.error(sb.toString());
+        return list;
     }
 
-    private CommandResult mv(String[] args, SimulatedSystem sys) {
-        if (args.length < 2) {
-            return CommandResult.error("mv: missing destination file operand");
+    private static String joinLines(List<String> lines) {
+        if (lines.isEmpty()) {
+            return "";
         }
-        String dest = args[args.length - 1];
-        List<String> sources = List.of(args).subList(0, args.length - 1);
         StringBuilder sb = new StringBuilder();
-        for (String src : sources) {
-            VfsNode srcNode = sys.resolve(src);
-            if (srcNode == null) {
-                sb.append("mv: cannot stat '").append(src).append("': No such file or directory\n");
+        for (String l : lines) {
+            sb.append(l).append('\n');
+        }
+        return sb.toString();
+    }
+
+    private static List<String> readInput(SimulatedSystem sys, String[] fileArgs, String stdin) {
+        List<String> lines = new ArrayList<>();
+        if (fileArgs.length == 0) {
+            if (stdin == null) {
+                return new ArrayList<>();
+            }
+            return linesOf(stdin);
+        }
+        for (String f : fileArgs) {
+            if ("-".equals(f)) {
+                if (stdin != null) {
+                    lines.addAll(linesOf(stdin));
+                }
                 continue;
             }
-            removeFromParent(sys, src, srcNode);
-            VfsNode destNode = sys.resolve(dest);
-            String targetName = destNode != null && destNode.isDirectory() ? basename(src) : basename(dest);
-            VfsNode targetParent = destNode != null && destNode.isDirectory() ? destNode : sys.resolve(parent(sys.absolute(dest)));
-            if (targetParent == null || !targetParent.isDirectory()) {
-                sb.append("mv: cannot move '").append(src).append("' to '").append(dest)
-                        .append("': No such file or directory\n");
-            } else {
-                srcNode.rename(targetName);
-                targetParent.addChild(srcNode);
+            VfsNode n = sys.resolve(f);
+            if (n == null) {
+                throw new CmdError("No such file: " + f);
             }
-        }
-        return sb.length() == 0 ? CommandResult.ok("") : CommandResult.error(sb.toString());
-    }
-
-    private CommandResult chmod(String[] args, SimulatedSystem sys) {
-        if (args.length < 2) {
-            return CommandResult.error("chmod: missing operand");
-        }
-        int mode;
-        try {
-            mode = Integer.parseInt(args[0], 8);
-        } catch (NumberFormatException e) {
-            return CommandResult.error("chmod: invalid mode: '" + args[0] + "'");
-        }
-        StringBuilder sb = new StringBuilder();
-        for (int i = 1; i < args.length; i++) {
-            VfsNode node = sys.resolve(args[i]);
-            if (node == null) {
-                sb.append("chmod: cannot access '").append(args[i])
-                        .append("': No such file or directory\n");
-            } else {
-                node.setMode(mode);
+            if (n.isDirectory()) {
+                throw new CmdError("Is a directory: " + f);
             }
-        }
-        return sb.length() == 0 ? CommandResult.ok("") : CommandResult.error(sb.toString());
-    }
-
-    // ---------- 系统状态命令 ----------
-
-    private CommandResult ps(String[] args, SimulatedSystem sys) {
-        StringBuilder sb = new StringBuilder();
-        sb.append(String.format("%-8s %6s %5s %5s   %s%n", "USER", "PID", "%CPU", "%MEM", "COMMAND"));
-        for (SimProcess p : sys.getProcesses()) {
-            sb.append(String.format("%-8s %6d %5.1f %5.1f   %s%n",
-                    p.user(), p.pid(), p.cpu(), p.mem(), p.command()));
-        }
-        return CommandResult.ok(sb.toString());
-    }
-
-    private CommandResult top(String[] args, SimulatedSystem sys) {
-        StringBuilder sb = new StringBuilder();
-        sb.append(String.format("top - %s  load average: %s%n",
-                DATE_FMT.format(LocalDateTime.now()), sys.getLoadAverage()));
-        sb.append("Tasks: ").append(sys.getProcesses().size())
-                .append(" total,   1 running,   ").append(sys.getProcesses().size() - 1)
-                .append(" sleeping,   0 stopped,   0 zombie\n");
-        double us = sys.getCpuUsage();
-        sb.append(String.format("%%Cpu(s): %5.1f us, %5.1f sy,  0.0 ni, %5.1f id,  1.0 wa,  0.2 st%n",
-                us, us / 4.0, 100 - us));
-        sb.append(String.format("MiB Mem : %8.1f total, %8.1f free, %8.1f used,    0.0 buff/cache%n",
-                sys.getMemTotalMb() * 1.0, (sys.getMemTotalMb() - sys.getMemUsedMb()) * 1.0,
-                sys.getMemUsedMb() * 1.0));
-        sb.append(String.format("MiB Swap: %8.1f total, %8.1f free, %8.1f used%n%n",
-                sys.getSwapTotalMb() * 1.0, (sys.getSwapTotalMb() - sys.getSwapUsedMb()) * 1.0,
-                sys.getSwapUsedMb() * 1.0));
-        sb.append(String.format("    PID %-8s %5s %5s   %s%n", "USER", "%CPU", "%MEM", "COMMAND"));
-        List<SimProcess> sorted = new ArrayList<>(sys.getProcesses());
-        sorted.sort(Comparator.comparingDouble(SimProcess::cpu).reversed());
-        for (SimProcess p : sorted) {
-            sb.append(String.format("%7d %-8s %5.1f %5.1f   %s%n",
-                    p.pid(), p.user(), p.cpu(), p.mem(), p.command()));
-        }
-        return CommandResult.ok(sb.toString());
-    }
-
-    private CommandResult df(String[] args, SimulatedSystem sys) {
-        boolean human = false;
-        for (String arg : args) {
-            if (arg.contains("h")) {
-                human = true;
+            if (!sys.canRead(n)) {
+                throw new CmdError("Permission denied: " + f);
             }
+            lines.addAll(linesOf(n.getContent()));
         }
-        StringBuilder sb = new StringBuilder();
-        sb.append(String.format("%-12s %-6s %8s %8s %8s %5s %s%n",
-                "Filesystem", "Type", "Size", "Used", "Avail", "Use%", "Mounted on"));
-        for (SimulatedSystem.DiskMount d : sys.getDisks()) {
-            long avail = d.totalMb() - d.usedMb();
-            int usePct = (int) Math.round(d.usedMb() * 100.0 / d.totalMb());
-            if (human) {
-                sb.append(String.format("%-12s %-6s %8s %8s %8s %4d%% %s%n",
-                        d.filesystem(), d.type(), human(d.totalMb()), human(d.usedMb()),
-                        human(avail), usePct, d.mountPoint()));
-            } else {
-                sb.append(String.format("%-12s %-6s %8d %8d %8d %4d%% %s%n",
-                        d.filesystem(), d.type(), d.totalMb() * 1024, d.usedMb() * 1024,
-                        avail * 1024, usePct, d.mountPoint()));
+        return lines;
+    }
+
+    private static String humanBytes(long bytes) {
+        if (bytes < 1024) {
+            return bytes + "B";
+        }
+        double k = bytes / 1024.0;
+        if (k < 1024) {
+            return String.format("%.1fK", k);
+        }
+        double m = k / 1024.0;
+        if (m < 1024) {
+            return String.format("%.1fM", m);
+        }
+        return String.format("%.1fG", m / 1024.0);
+    }
+
+    private static String humanMb(long mb) {
+        if (mb < 1024) {
+            return mb + "M";
+        }
+        return String.format("%.1fG", mb / 1024.0);
+    }
+
+    // ---------------- 文件与目录命令 ----------------
+
+    private void registerFileCommands() {
+        register("pwd", (a, stdin, sys) -> CommandResult.ok(sys.getCwd()));
+
+        register("ls", (a, stdin, sys) -> {
+            boolean longFmt = false;
+            boolean all = false;
+            String path = null;
+            for (String x : a) {
+                if (x.startsWith("-") && x.length() > 1) {
+                    if (x.contains("l")) longFmt = true;
+                    if (x.contains("a")) all = true;
+                } else {
+                    path = x;
+                }
             }
-        }
-        return CommandResult.ok(sb.toString());
-    }
-
-    private CommandResult free(String[] args, SimulatedSystem sys) {
-        boolean inMb = false;
-        for (String arg : args) {
-            if (arg.contains("m")) {
-                inMb = true;
+            VfsNode dir = path == null ? sys.resolve(".") : sys.resolve(path);
+            if (dir == null) {
+                throw new CmdError("ls: cannot access '" + path + "': No such file or directory");
             }
-        }
-        StringBuilder sb = new StringBuilder();
-        sb.append(String.format("%-12s %12s %12s %12s%n", "", "total", "used", "free"));
-        long freeMem = sys.getMemTotalMb() - sys.getMemUsedMb();
-        long freeSwap = sys.getSwapTotalMb() - sys.getSwapUsedMb();
-        if (inMb) {
-            sb.append(String.format("%-12s %12d %12d %12d%n", "Mem:", sys.getMemTotalMb(),
-                    sys.getMemUsedMb(), freeMem));
-            sb.append(String.format("%-12s %12d %12d %12d%n", "Swap:", sys.getSwapTotalMb(),
-                    sys.getSwapUsedMb(), freeSwap));
-        } else {
-            sb.append(String.format("%-12s %12d %12d %12d%n", "Mem:", sys.getMemTotalMb() * 1024,
-                    sys.getMemUsedMb() * 1024, freeMem * 1024));
-            sb.append(String.format("%-12s %12d %12d %12d%n", "Swap:", sys.getSwapTotalMb() * 1024,
-                    sys.getSwapUsedMb() * 1024, freeSwap * 1024));
-        }
-        return CommandResult.ok(sb.toString());
-    }
-
-    private CommandResult history(String[] args, SimulatedSystem sys) {
-        List<String> h = sys.getHistory();
-        StringBuilder sb = new StringBuilder();
-        // 最后一条是 history 自身，不显示
-        for (int i = 0; i < h.size() - 1; i++) {
-            sb.append(String.format("%4d  %s%n", i + 1, h.get(i)));
-        }
-        return CommandResult.ok(sb.toString());
-    }
-
-    // ---------- 服务与日志 ----------
-
-    private CommandResult systemctl(String[] args, SimulatedSystem sys) {
-        if (args.length == 0) {
+            if (!dir.isDirectory()) {
+                return CommandResult.ok(sys.basename(sys.absolute(path)));
+            }
+            List<String> names = new ArrayList<>(dir.getChildren().keySet());
+            if (!all) {
+                names.removeIf(n -> n.startsWith("."));
+            }
+            names.sort(String::compareTo);
             StringBuilder sb = new StringBuilder();
-            sb.append(String.format("%-16s %-10s %s%n", "UNIT", "STATE", "DESCRIPTION"));
-            for (Map.Entry<String, Boolean> e : sys.getServices().entrySet()) {
-                sb.append(String.format("%-16s %-10s %s%n", e.getKey(),
-                        e.getValue() ? "active" : "inactive", serviceDesc(e.getKey())));
+            for (String name : names) {
+                VfsNode c = dir.child(name);
+                if (longFmt) {
+                    sb.append(c.permissionString()).append(" 1 ").append(c.getOwner()).append(' ').append(c.getGroup())
+                            .append(String.format(" %6d Dec 17 09:00 ", c.size())).append(name).append('\n');
+                } else {
+                    sb.append(name).append("  ");
+                }
             }
             return CommandResult.ok(sb.toString());
-        }
-        String action = args[0];
-        if (args.length < 2) {
-            return CommandResult.error("systemctl: missing unit argument");
-        }
-        String unit = args[1];
-        if (!sys.getServices().containsKey(unit)) {
-            return CommandResult.error("Unit " + unit + ".service could not be found.");
-        }
-        switch (action) {
-            case "status" -> {
-                boolean running = sys.getServices().get(unit);
-                StringBuilder sb = new StringBuilder();
-                sb.append("● ").append(unit).append(".service - ").append(serviceDesc(unit)).append('\n');
-                sb.append("   Loaded: loaded (/etc/systemd/system/").append(unit).append(".service; enabled)\n");
-                sb.append("   Active: ").append(running ? "active (running)" : "inactive (dead)").append('\n');
-                sb.append(running ? "   Main PID: " + (1000 + Math.abs(unit.hashCode() % 400)) + " (" + unit + ")\n" : "");
-                return CommandResult.ok(sb.toString());
-            }
-            case "start" -> {
-                sys.getServices().put(unit, true);
-                return CommandResult.ok("Started " + unit + ".service.");
-            }
-            case "stop" -> {
-                sys.getServices().put(unit, false);
-                return CommandResult.ok("Stopped " + unit + ".service.");
-            }
-            case "restart" -> {
-                sys.getServices().put(unit, true);
-                return CommandResult.ok("Restarted " + unit + ".service.");
-            }
-            default -> {
-                return CommandResult.error("Unknown operation " + action + ".");
-            }
-        }
-    }
+        });
 
-    private String serviceDesc(String unit) {
-        return switch (unit) {
-            case "mysql" -> "MySQL 数据库服务";
-            case "nginx" -> "Nginx 反向代理";
-            case "his-web" -> "HIS 门诊挂号 Web 服务";
-            case "emr-service" -> "电子病历服务";
-            case "pacs-service" -> "影像归档服务";
-            case "lis-service" -> "检验信息服务";
-            case "backup-service" -> "数据库备份服务";
-            default -> unit;
-        };
-    }
-
-    private CommandResult journalctl(String[] args, SimulatedSystem sys) {
-        String unit = null;
-        for (int i = 0; i < args.length; i++) {
-            if ("-u".equals(args[i]) && i + 1 < args.length) {
-                unit = args[i + 1];
-            }
-        }
-        StringBuilder sb = new StringBuilder();
-        sb.append("-- Logs begin at Thu 2026-12-01 08:00:00 CST. --\n");
-        String[][] logs = {
-                {"his-web", "Dec 17 09:02:11 medops-server his-web[1288]: 门诊挂号服务启动完成"},
-                {"his-web", "Dec 17 10:15:02 medops-server his-web[1288]: 数据库连接池使用率 78%"},
-                {"emr-service", "Dec 17 10:20:11 medops-server emr-service[1301]: 病历归档失败，重试中"},
-                {"emr-service", "Dec 17 10:20:12 medops-server emr-service[1301]: 重试成功，病历已归档"},
-                {"mysql", "Dec 17 08:55:00 medops-server mysqld[823]: ready for connections"},
-                {"mysql", "Dec 17 10:30:00 medops-server mysqld[823]: Aborted connection 12 to db his"},
-                {"nginx", "Dec 17 09:01:00 medops-server nginx[1043]: worker process ready"}
-        };
-        for (String[] log : logs) {
-            if (unit == null || unit.equals(log[0])) {
-                sb.append(log[1]).append('\n');
-            }
-        }
-        return CommandResult.ok(sb.toString());
-    }
-
-    // ---------- 工具方法 ----------
-
-    private List<String> tokenize(String line) {
-        List<String> tokens = new ArrayList<>();
-        StringBuilder current = new StringBuilder();
-        char quote = 0;
-        boolean hasToken = false;
-        for (int i = 0; i < line.length(); i++) {
-            char c = line.charAt(i);
-            if (quote != 0) {
-                if (c == quote) {
-                    quote = 0;
-                } else {
-                    current.append(c);
-                }
-                hasToken = true;
-            } else if (c == '\'' || c == '"') {
-                quote = c;
-                hasToken = true;
-            } else if (Character.isWhitespace(c)) {
-                if (hasToken) {
-                    tokens.add(current.toString());
-                    current.setLength(0);
-                    hasToken = false;
-                }
+        register("cd", (a, stdin, sys) -> {
+            String target;
+            if (a.length == 0) {
+                VirtualUser u = sys.getUsers().current();
+                target = u == null ? "/home/" + sys.currentUser() : u.home();
             } else {
-                current.append(c);
-                hasToken = true;
+                target = a[0];
+            }
+            VfsNode n = sys.resolve(target);
+            if (n == null) {
+                throw new CmdError("cd: " + target + ": No such file or directory");
+            }
+            if (!n.isDirectory()) {
+                throw new CmdError("cd: " + target + ": Not a directory");
+            }
+            if (!sys.canExecute(n)) {
+                throw new CmdError("cd: " + target + ": Permission denied");
+            }
+            sys.setCwd(sys.absolute(target));
+            return CommandResult.ok("");
+        });
+
+        register("mkdir", (a, stdin, sys) -> {
+            boolean p = false;
+            List<String> names = new ArrayList<>();
+            for (String x : a) {
+                if ("-p".equals(x)) {
+                    p = true;
+                } else {
+                    names.add(x);
+                }
+            }
+            if (names.isEmpty()) {
+                throw new CmdError("mkdir: missing operand");
+            }
+            for (String name : names) {
+                VfsNode parent = sys.resolve(sys.parent(name));
+                if (parent == null || !parent.isDirectory()) {
+                    if (p) {
+                        continue;
+                    }
+                    throw new CmdError("mkdir: cannot create directory '" + name + "': No such file or directory");
+                }
+                if (!sys.canWrite(parent)) {
+                    throw new CmdError("mkdir: cannot create directory '" + name + "': Permission denied");
+                }
+                String base = sys.basename(name);
+                if (parent.child(base) != null) {
+                    throw new CmdError("mkdir: cannot create directory '" + name + "': File exists");
+                }
+                parent.addChild(VfsNode.dir(base, sys.currentUser(), "root", 0755));
+            }
+            return CommandResult.ok("");
+        });
+
+        register("rmdir", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                throw new CmdError("rmdir: missing operand");
+            }
+            VfsNode n = sys.resolve(a[0]);
+            if (n == null) {
+                throw new CmdError("rmdir: failed to remove '" + a[0] + "': No such file or directory");
+            }
+            if (!n.isDirectory()) {
+                throw new CmdError("rmdir: failed to remove '" + a[0] + "': Not a directory");
+            }
+            if (!n.getChildren().isEmpty()) {
+                throw new CmdError("rmdir: failed to remove '" + a[0] + "': Directory not empty");
+            }
+            VfsNode parent = sys.resolve(sys.parent(a[0]));
+            if (parent == null || !sys.canWrite(parent)) {
+                throw new CmdError("rmdir: failed to remove '" + a[0] + "': Permission denied");
+            }
+            parent.removeChild(n.getName());
+            return CommandResult.ok("");
+        });
+
+        register("touch", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                throw new CmdError("touch: missing file operand");
+            }
+            for (String f : a) {
+                VfsNode n = sys.resolve(f);
+                if (n != null) {
+                    n.setModifiedAt(LocalDateTime.now());
+                    continue;
+                }
+                VfsNode parent = sys.resolve(sys.parent(f));
+                if (parent == null || !parent.isDirectory()) {
+                    throw new CmdError("touch: cannot touch '" + f + "': No such file or directory");
+                }
+                if (!sys.canWrite(parent)) {
+                    throw new CmdError("touch: cannot touch '" + f + "': Permission denied");
+                }
+                parent.addChild(VfsNode.file(sys.basename(f), "", sys.currentUser(), "root", 0644));
+            }
+            return CommandResult.ok("");
+        });
+
+        register("rm", (a, stdin, sys) -> {
+            boolean recursive = false;
+            boolean force = false;
+            List<String> names = new ArrayList<>();
+            for (String x : a) {
+                if ("-r".equals(x) || "-rf".equals(x) || "-fr".equals(x)) {
+                    recursive = true;
+                    force = true;
+                } else if ("-f".equals(x)) {
+                    force = true;
+                } else {
+                    names.add(x);
+                }
+            }
+            if (names.isEmpty()) {
+                throw new CmdError("rm: missing operand");
+            }
+            for (String name : names) {
+                VfsNode n = sys.resolve(name);
+                if (n == null) {
+                    if (force) {
+                        continue;
+                    }
+                    throw new CmdError("rm: cannot remove '" + name + "': No such file or directory");
+                }
+                VfsNode parent = sys.resolve(sys.parent(name));
+                if (parent == null || !sys.canWrite(parent)) {
+                    throw new CmdError("rm: cannot remove '" + name + "': Permission denied");
+                }
+                if (n.isDirectory() && !recursive) {
+                    throw new CmdError("rm: cannot remove '" + name + "': Is a directory");
+                }
+                parent.removeChild(n.getName());
+            }
+            return CommandResult.ok("");
+        });
+
+        register("cat", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                if (stdin == null) {
+                    throw new CmdError("cat: missing operand");
+                }
+                return CommandResult.ok(stdin);
+            }
+            StringBuilder sb = new StringBuilder();
+            boolean failed = false;
+            for (String f : a) {
+                VfsNode n = sys.resolve(f);
+                if (n == null) {
+                    sb.append("cat: ").append(f).append(": No such file or directory\n");
+                    failed = true;
+                } else if (n.isDirectory()) {
+                    sb.append("cat: ").append(f).append(": Is a directory\n");
+                    failed = true;
+                } else if (!sys.canRead(n)) {
+                    sb.append("cat: ").append(f).append(": Permission denied\n");
+                    failed = true;
+                } else {
+                    sb.append(n.getContent());
+                }
+            }
+            return failed ? CommandResult.error(sb.toString()) : CommandResult.ok(sb.toString());
+        });
+
+        register("cp", (a, stdin, sys) -> {
+            boolean recursive = false;
+            List<String> rest = new ArrayList<>();
+            for (String x : a) {
+                if ("-r".equals(x) || "-R".equals(x)) {
+                    recursive = true;
+                } else {
+                    rest.add(x);
+                }
+            }
+            if (rest.size() < 2) {
+                throw new CmdError("cp: missing destination file operand");
+            }
+            String dest = rest.get(rest.size() - 1);
+            VfsNode destNode = sys.resolve(dest);
+            List<String> sources = rest.subList(0, rest.size() - 1);
+            for (String src : sources) {
+                VfsNode srcNode = sys.resolve(src);
+                if (srcNode == null) {
+                    throw new CmdError("cp: cannot stat '" + src + "': No such file or directory");
+                }
+                if (srcNode.isDirectory() && !recursive) {
+                    throw new CmdError("cp: -r not specified; omitting directory '" + src + "'");
+                }
+                VfsNode targetParent;
+                String targetName;
+                if (destNode != null && destNode.isDirectory()) {
+                    targetParent = destNode;
+                    targetName = srcNode.getName();
+                } else {
+                    targetParent = sys.resolve(sys.parent(dest));
+                    targetName = sys.basename(dest);
+                }
+                if (targetParent == null || !targetParent.isDirectory()) {
+                    throw new CmdError("cp: cannot create '" + dest + "': No such file or directory");
+                }
+                if (!sys.canWrite(targetParent)) {
+                    throw new CmdError("cp: cannot create '" + dest + "': Permission denied");
+                }
+                targetParent.addChild(copyNode(srcNode, targetName));
+            }
+            return CommandResult.ok("");
+        });
+
+        register("mv", (a, stdin, sys) -> {
+            if (a.length < 2) {
+                throw new CmdError("mv: missing destination file operand");
+            }
+            String src = a[0];
+            String dest = a[1];
+            VfsNode srcNode = sys.resolve(src);
+            if (srcNode == null) {
+                throw new CmdError("mv: cannot stat '" + src + "': No such file or directory");
+            }
+            VfsNode srcParent = sys.resolve(sys.parent(src));
+            VfsNode destNode = sys.resolve(dest);
+            String targetParentPath;
+            String targetName;
+            if (destNode != null && destNode.isDirectory()) {
+                targetParentPath = sys.absolute(dest);
+                targetName = srcNode.getName();
+            } else {
+                targetParentPath = sys.parent(dest);
+                targetName = sys.basename(dest);
+            }
+            VfsNode targetParent = sys.resolve(targetParentPath);
+            if (targetParent == null || !targetParent.isDirectory()) {
+                throw new CmdError("mv: cannot move '" + src + "' to '" + dest + "': No such file or directory");
+            }
+            if (srcParent == null || !sys.canWrite(srcParent) || !sys.canWrite(targetParent)) {
+                throw new CmdError("mv: cannot move '" + src + "': Permission denied");
+            }
+            srcParent.removeChild(srcNode.getName());
+            srcNode.setName(targetName);
+            targetParent.addChild(srcNode);
+            return CommandResult.ok("");
+        });
+
+        register("find", (a, stdin, sys) -> {
+            String start = ".";
+            String namePattern = null;
+            for (int i = 0; i < a.length; i++) {
+                if ("-name".equals(a[i]) && i + 1 < a.length) {
+                    namePattern = a[i + 1];
+                    i++;
+                } else if (!a[i].startsWith("-")) {
+                    start = a[i];
+                }
+            }
+            VfsNode startNode = sys.resolve(start);
+            if (startNode == null) {
+                throw new CmdError("find: '" + start + "': No such file or directory");
+            }
+            String startPath = sys.absolute(start);
+            List<String> results = new ArrayList<>();
+            collectFind(startNode, startPath, namePattern, results);
+            return CommandResult.ok(joinLines(results));
+        });
+
+        register("tree", (a, stdin, sys) -> {
+            VfsNode start = a.length > 0 ? sys.resolve(a[0]) : sys.resolve(".");
+            if (start == null) {
+                throw new CmdError("tree: No such file or directory");
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append(start.getName()).append('\n');
+            collectTree(start, "", sb);
+            return CommandResult.ok(sb.toString());
+        });
+
+        register("stat", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                throw new CmdError("stat: missing operand");
+            }
+            VfsNode n = sys.resolve(a[0]);
+            if (n == null) {
+                throw new CmdError("stat: cannot statx '" + a[0] + "': No such file or directory");
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append("  File: ").append(n.getName()).append('\n');
+            sb.append("  Size: ").append(n.size()).append("\tBlocks: 8\tIO Block: 4096\t").append(n.isDirectory() ? "directory" : "regular file").append('\n');
+            sb.append("Device: 0,1\tInode: 1000\tLinks: 1\n");
+            sb.append("Access: (").append(n.modeOctal()).append('/').append(n.permissionString()).append(")  Uid: (").append(n.getOwner()).append(")  Gid: (").append(n.getGroup()).append(")\n");
+            sb.append("Modify: ").append(n.getModifiedAt() == null ? "-" : n.getModifiedAt().toString()).append('\n');
+            return CommandResult.ok(sb.toString());
+        });
+
+        register("file", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                throw new CmdError("file: missing operand");
+            }
+            StringBuilder sb = new StringBuilder();
+            for (String f : a) {
+                VfsNode n = sys.resolve(f);
+                if (n == null) {
+                    sb.append(f).append(": cannot open (No such file or directory)\n");
+                    continue;
+                }
+                sb.append(f).append(": ").append(fileType(n)).append('\n');
+            }
+            return CommandResult.ok(sb.toString());
+        });
+
+        register("du", (a, stdin, sys) -> {
+            boolean human = false;
+            boolean summary = false;
+            String path = ".";
+            for (String x : a) {
+                if (x.startsWith("-")) {
+                    if (x.contains("h")) human = true;
+                    if (x.contains("s")) summary = true;
+                } else {
+                    path = x;
+                }
+            }
+            VfsNode n = sys.resolve(path);
+            if (n == null) {
+                throw new CmdError("du: cannot access '" + path + "': No such file or directory");
+            }
+            long bytes = nodeSize(n);
+            String out = human ? humanBytes(bytes) : String.valueOf((bytes + 1023) / 1024);
+            if (summary) {
+                return CommandResult.ok(out + "\t" + path + "\n");
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append((human ? humanBytes(bytes) : String.valueOf((bytes + 1023) / 1024))).append("\t").append(path).append('\n');
+            for (VfsNode c : n.getChildren().values()) {
+                long cb = nodeSize(c);
+                sb.append(human ? humanBytes(cb) : String.valueOf((cb + 1023) / 1024)).append("\t").append(sys.joinPath(path, c.getName())).append('\n');
+            }
+            return CommandResult.ok(sb.toString());
+        });
+
+        register("df", (a, stdin, sys) -> {
+            boolean human = false;
+            for (String x : a) {
+                if ("-h".equals(x)) {
+                    human = true;
+                }
+            }
+            long total = sys.diskTotalMb();
+            long used = sys.diskUsedMb();
+            long avail = Math.max(0, total - used);
+            int pct = total == 0 ? 0 : (int) Math.round(used * 100.0 / total);
+            String header = "Filesystem      Size  Used Avail Use% Mounted on\n";
+            String rootLine = String.format("/dev/sda1 %8s %5s %5s %3d%% /\n",
+                    human ? humanMb(total) : String.valueOf(total),
+                    human ? humanMb(used) : String.valueOf(used),
+                    human ? humanMb(avail) : String.valueOf(avail), pct);
+            String tmpLine = human ? "tmpfs          1.6G   10M  1.6G   1% /dev/shm\n" : "tmpfs          1600   10  1590   1% /dev/shm\n";
+            return CommandResult.ok(header + rootLine + tmpLine);
+        });
+    }
+
+    private static VfsNode copyNode(VfsNode src, String newName) {
+        VfsNode copy;
+        if (src.isDirectory()) {
+            copy = VfsNode.dir(newName, src.getOwner(), src.getGroup(), src.getMode());
+            for (VfsNode c : src.getChildren().values()) {
+                copy.addChild(copyNode(c, c.getName()));
+            }
+        } else {
+            copy = VfsNode.file(newName, src.getContent(), src.getOwner(), src.getGroup(), src.getMode());
+        }
+        return copy;
+    }
+
+    private static long nodeSize(VfsNode n) {
+        long total = n.size();
+        if (n.isDirectory()) {
+            for (VfsNode c : n.getChildren().values()) {
+                total += nodeSize(c);
             }
         }
-        if (hasToken) {
-            tokens.add(current.toString());
+        return total;
+    }
+
+    private static void collectFind(VfsNode node, String path, String pattern, List<String> results) {
+        if (pattern == null || globMatch(pattern, node.getName())) {
+            results.add(path);
         }
-        return tokens;
+        if (node.isDirectory()) {
+            for (VfsNode c : node.getChildren().values()) {
+                collectFind(c, "/".equals(path) ? "/" + c.getName() : path + "/" + c.getName(), pattern, results);
+            }
+        }
     }
 
-    private String parent(String abs) {
-        int idx = abs.lastIndexOf('/');
-        return idx <= 0 ? "/" : abs.substring(0, idx);
+    private static void collectTree(VfsNode node, String indent, StringBuilder sb) {
+        List<VfsNode> children = new ArrayList<>(node.getChildren().values());
+        for (int i = 0; i < children.size(); i++) {
+            VfsNode c = children.get(i);
+            boolean last = i == children.size() - 1;
+            sb.append(indent).append(last ? "└── " : "├── ").append(c.getName()).append('\n');
+            if (c.isDirectory()) {
+                collectTree(c, indent + (last ? "    " : "│   "), sb);
+            }
+        }
     }
 
-    private String basename(String path) {
-        int idx = path.lastIndexOf('/');
-        return idx < 0 ? path : path.substring(idx + 1);
+    private static boolean globMatch(String pattern, String name) {
+        String regex = pattern.replace(".", "\\.").replace("*", ".*").replace("?", ".");
+        return name.matches(regex);
     }
 
-    private String[] slice(String[] arr, int from, int to) {
-        String[] result = new String[to - from];
-        System.arraycopy(arr, from, result, 0, to - from);
+    private static String fileType(VfsNode n) {
+        if (n.isDirectory()) {
+            return "directory";
+        }
+        String c = n.getContent();
+        if (c == null || c.isEmpty()) {
+            return "empty";
+        }
+        if (c.startsWith("<binary>")) {
+            return "ELF 64-bit LSB executable, x86-64";
+        }
+        if (c.contains("\u0000")) {
+            return "data";
+        }
+        return "ASCII text";
+    }
+
+    // ---------------- 文本处理命令 ----------------
+
+    private void registerTextCommands() {
+        register("echo", (a, stdin, sys) -> CommandResult.ok(String.join(" ", a)));
+
+        register("grep", (a, stdin, sys) -> {
+            boolean ignoreCase = false;
+            boolean invert = false;
+            String pattern = null;
+            List<String> files = new ArrayList<>();
+            for (String x : a) {
+                if ("-i".equals(x)) {
+                    ignoreCase = true;
+                } else if ("-v".equals(x)) {
+                    invert = true;
+                } else if (pattern == null) {
+                    pattern = x;
+                } else {
+                    files.add(x);
+                }
+            }
+            if (pattern == null) {
+                throw new CmdError("grep: missing pattern");
+            }
+            List<String> lines = readInput(sys, files.toArray(new String[0]), stdin);
+            String pat = ignoreCase ? pattern.toLowerCase() : pattern;
+            StringBuilder sb = new StringBuilder();
+            boolean any = false;
+            for (String l : lines) {
+                boolean match = ignoreCase ? l.toLowerCase().contains(pat) : l.contains(pat);
+                if (invert) {
+                    match = !match;
+                }
+                if (match) {
+                    sb.append(l).append('\n');
+                    any = true;
+                }
+            }
+            return any ? CommandResult.ok(sb.toString()) : CommandResult.error("");
+        });
+
+        register("head", (a, stdin, sys) -> {
+            int n = 10;
+            List<String> files = new ArrayList<>();
+            for (int i = 0; i < a.length; i++) {
+                if ("-n".equals(a[i]) && i + 1 < a.length) {
+                    n = Integer.parseInt(a[i + 1]);
+                    i++;
+                } else if (a[i].startsWith("-n")) {
+                    n = Integer.parseInt(a[i].substring(2));
+                } else {
+                    files.add(a[i]);
+                }
+            }
+            List<String> lines = readInput(sys, files.toArray(new String[0]), stdin);
+            return CommandResult.ok(joinLines(lines.subList(0, Math.min(n, lines.size()))));
+        });
+
+        register("tail", (a, stdin, sys) -> {
+            int n = 10;
+            List<String> files = new ArrayList<>();
+            for (int i = 0; i < a.length; i++) {
+                if ("-n".equals(a[i]) && i + 1 < a.length) {
+                    n = Integer.parseInt(a[i + 1]);
+                    i++;
+                } else if (a[i].startsWith("-n")) {
+                    n = Integer.parseInt(a[i].substring(2));
+                } else {
+                    files.add(a[i]);
+                }
+            }
+            List<String> lines = readInput(sys, files.toArray(new String[0]), stdin);
+            int from = Math.max(0, lines.size() - n);
+            return CommandResult.ok(joinLines(lines.subList(from, lines.size())));
+        });
+
+        register("wc", (a, stdin, sys) -> {
+            boolean linesOnly = false;
+            boolean wordsOnly = false;
+            List<String> files = new ArrayList<>();
+            for (String x : a) {
+                if ("-l".equals(x)) {
+                    linesOnly = true;
+                } else if ("-w".equals(x)) {
+                    wordsOnly = true;
+                } else if (!x.startsWith("-")) {
+                    files.add(x);
+                }
+            }
+            List<String> lines = readInput(sys, files.toArray(new String[0]), stdin);
+            int lc = lines.size();
+            int wc = 0;
+            int cc = 0;
+            for (String l : lines) {
+                wc += l.trim().isEmpty() ? 0 : l.trim().split("\\s+").length;
+                cc += l.length() + 1;
+            }
+            if (linesOnly) {
+                return CommandResult.ok(lc + "\n");
+            }
+            if (wordsOnly) {
+                return CommandResult.ok(wc + "\n");
+            }
+            return CommandResult.ok(String.format("%4d %4d %4d\n", lc, wc, cc));
+        });
+
+        register("sort", (a, stdin, sys) -> {
+            boolean reverse = false;
+            List<String> files = new ArrayList<>();
+            for (String x : a) {
+                if ("-r".equals(x)) {
+                    reverse = true;
+                } else if (!x.startsWith("-")) {
+                    files.add(x);
+                }
+            }
+            List<String> lines = readInput(sys, files.toArray(new String[0]), stdin);
+            lines.sort(String::compareTo);
+            if (reverse) {
+                java.util.Collections.reverse(lines);
+            }
+            return CommandResult.ok(joinLines(lines));
+        });
+
+        register("uniq", (a, stdin, sys) -> {
+            boolean count = false;
+            List<String> files = new ArrayList<>();
+            for (String x : a) {
+                if ("-c".equals(x)) {
+                    count = true;
+                } else if (!x.startsWith("-")) {
+                    files.add(x);
+                }
+            }
+            List<String> lines = readInput(sys, files.toArray(new String[0]), stdin);
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < lines.size(); i++) {
+                int j = i + 1;
+                while (j < lines.size() && lines.get(j).equals(lines.get(i))) {
+                    j++;
+                }
+                if (count) {
+                    sb.append(String.format("%7d %s%n", j - i, lines.get(i)));
+                } else {
+                    sb.append(lines.get(i)).append('\n');
+                }
+                i = j - 1;
+            }
+            return CommandResult.ok(sb.toString());
+        });
+
+        register("cut", (a, stdin, sys) -> {
+            String delim = "\t";
+            int field = 1;
+            List<String> files = new ArrayList<>();
+            for (int i = 0; i < a.length; i++) {
+                String x = a[i];
+                if ("-d".equals(x) && i + 1 < a.length) {
+                    delim = a[++i];
+                } else if (x.startsWith("-d") && x.length() > 2) {
+                    delim = x.substring(2);
+                } else if ("-f".equals(x) && i + 1 < a.length) {
+                    field = Integer.parseInt(a[++i]);
+                } else if (x.startsWith("-f") && x.length() > 2) {
+                    field = Integer.parseInt(x.substring(2));
+                } else if (!x.startsWith("-")) {
+                    files.add(x);
+                }
+            }
+            List<String> lines = readInput(sys, files.toArray(new String[0]), stdin);
+            StringBuilder sb = new StringBuilder();
+            for (String l : lines) {
+                String[] parts = l.split(java.util.regex.Pattern.quote(delim), -1);
+                sb.append(field >= 1 && field <= parts.length ? parts[field - 1] : "").append('\n');
+            }
+            return CommandResult.ok(sb.toString());
+        });
+
+        register("tee", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                throw new CmdError("tee: missing file operand");
+            }
+            String content = stdin == null ? "" : stdin;
+            String target = a[a.length - 1];
+            VfsNode file = sys.resolve(target);
+            if (file == null) {
+                VfsNode parent = sys.resolve(sys.parent(target));
+                if (parent == null || !parent.isDirectory()) {
+                    throw new CmdError("tee: " + target + ": No such file or directory");
+                }
+                file = VfsNode.file(sys.basename(target), "", sys.currentUser(), "root", 0644);
+                parent.addChild(file);
+            }
+            file.setContent("--append".equals(a[0]) && file.getContent() != null ? file.getContent() + content : content);
+            return CommandResult.ok(content);
+        });
+
+        register("less", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                return CommandResult.ok(stdin == null ? "" : stdin);
+            }
+            VfsNode n = sys.resolve(a[0]);
+            if (n == null) {
+                throw new CmdError("less: " + a[0] + ": No such file or directory");
+            }
+            if (n.isDirectory()) {
+                throw new CmdError("less: " + a[0] + ": Is a directory");
+            }
+            return CommandResult.ok(n.getContent() + "(END)");
+        });
+    }
+
+    private void registerMore() {
+        registerUserCommands();
+        registerSystemCommands();
+        registerServiceCommands();
+        registerNetworkCommands();
+        registerTerminalCommands();
+    }
+
+    // ---------------- 用户与权限命令 ----------------
+
+    private void registerUserCommands() {
+        register("whoami", (a, stdin, sys) -> CommandResult.ok(sys.currentUser()));
+
+        register("id", (a, stdin, sys) -> {
+            VirtualUser u = sys.getUsers().current();
+            String target = a.length > 0 ? a[0] : u.name();
+            VirtualUser tu = sys.getUsers().get(target);
+            if (tu == null) {
+                throw new CmdError("id: '" + target + "': no such user");
+            }
+            return CommandResult.ok("uid=" + tu.uid() + "(" + tu.name() + ") gid=" + tu.gid() + " groups=" + String.join(",", tu.groups()));
+        });
+
+        register("groups", (a, stdin, sys) -> {
+            VirtualUser u = sys.getUsers().current();
+            String target = a.length > 0 ? a[0] : u.name();
+            VirtualUser tu = sys.getUsers().get(target);
+            if (tu == null) {
+                throw new CmdError("groups: '" + target + "': no such user");
+            }
+            return CommandResult.ok(String.join(" ", tu.groups()));
+        });
+
+        register("chmod", (a, stdin, sys) -> {
+            if (a.length < 2) {
+                throw new CmdError("chmod: missing operand");
+            }
+            String mode = a[0];
+            int newMode = mode.matches("[0-7]{3,4}") ? Integer.parseInt(mode, 8) : -1;
+            for (int i = 1; i < a.length; i++) {
+                VfsNode n = sys.resolve(a[i]);
+                if (n == null) {
+                    throw new CmdError("chmod: cannot access '" + a[i] + "': No such file or directory");
+                }
+                if (!sys.isRoot() && !sys.currentUser().equals(n.getOwner())) {
+                    throw new CmdError("chmod: changing permissions of '" + a[i] + "': Operation not permitted");
+                }
+                n.setMode(newMode >= 0 ? newMode : applySymbolic(n.getMode(), mode));
+            }
+            return CommandResult.ok("");
+        });
+
+        register("chown", (a, stdin, sys) -> {
+            if (a.length < 2) {
+                throw new CmdError("chown: missing operand");
+            }
+            if (!sys.isRoot()) {
+                throw new CmdError("chown: changing ownership of '" + a[1] + "': Operation not permitted");
+            }
+            String spec = a[0];
+            String owner = spec;
+            String group = null;
+            int colon = spec.indexOf(':');
+            if (colon >= 0) {
+                owner = spec.substring(0, colon);
+                group = spec.substring(colon + 1);
+            }
+            for (int i = 1; i < a.length; i++) {
+                VfsNode n = sys.resolve(a[i]);
+                if (n == null) {
+                    throw new CmdError("chown: cannot access '" + a[i] + "': No such file or directory");
+                }
+                if (!owner.isEmpty()) {
+                    n.setOwner(owner);
+                }
+                if (group != null && !group.isEmpty()) {
+                    n.setGroup(group);
+                }
+            }
+            return CommandResult.ok("");
+        });
+
+        register("sudo", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                throw new CmdError("sudo: missing command");
+            }
+            VirtualUser u = sys.getUsers().current();
+            if (u == null || !u.sudoer()) {
+                throw new CmdError("sudo: " + sys.currentUser() + " is not in the sudoers file.");
+            }
+            Handler h = handlers.get(a[0]);
+            if (h == null) {
+                return CommandResult.error("sudo: " + a[0] + ": command not found");
+            }
+            String original = sys.currentUser();
+            sys.getUsers().setCurrentUser("root");
+            try {
+                return h.run(Arrays.copyOfRange(a, 1, a.length), stdin, sys);
+            } finally {
+                sys.getUsers().setCurrentUser(original);
+            }
+        });
+
+        register("su", (a, stdin, sys) -> {
+            String target = "root";
+            for (String x : a) {
+                if (!x.startsWith("-")) {
+                    target = x;
+                    break;
+                }
+            }
+            if (!sys.getUsers().exists(target)) {
+                throw new CmdError("su: user " + target + " does not exist");
+            }
+            sys.getUsers().setCurrentUser(target);
+            VirtualUser u = sys.getUsers().get(target);
+            if (u != null && u.home() != null) {
+                sys.setCwd(u.home());
+            }
+            return CommandResult.ok("");
+        });
+    }
+
+    private static int applySymbolic(int mode, String spec) {
+        String who = "a";
+        int opIdx = 0;
+        if (!spec.isEmpty() && "ugoa".indexOf(spec.charAt(0)) >= 0) {
+            who = String.valueOf(spec.charAt(0));
+            opIdx = 1;
+        }
+        if (opIdx >= spec.length()) {
+            throw new CmdError("chmod: invalid mode: '" + spec + "'");
+        }
+        char op = spec.charAt(opIdx);
+        String perms = spec.substring(opIdx + 1);
+        int bits = 0;
+        for (char p : perms.toCharArray()) {
+            if (p == 'r') {
+                bits |= 4;
+            } else if (p == 'w') {
+                bits |= 2;
+            } else if (p == 'x') {
+                bits |= 1;
+            } else {
+                throw new CmdError("chmod: invalid mode: '" + spec + "'");
+            }
+        }
+        int result = mode;
+        for (int shift : new int[]{6, 3, 0}) {
+            boolean applies = who.indexOf('a') >= 0
+                    || (shift == 6 && who.indexOf('u') >= 0)
+                    || (shift == 3 && who.indexOf('g') >= 0)
+                    || (shift == 0 && who.indexOf('o') >= 0);
+            if (!applies) {
+                continue;
+            }
+            int cur = (mode >> shift) & 7;
+            int nb = op == '+' ? (cur | bits) : op == '-' ? (cur & ~bits) : bits;
+            result = (result & ~(7 << shift)) | (nb << shift);
+        }
         return result;
     }
 
-    private void removeFromParent(SimulatedSystem sys, String target, VfsNode node) {
-        String abs = sys.absolute(target);
-        VfsNode parentNode = sys.resolve(parent(abs));
-        if (parentNode != null && parentNode.isDirectory()) {
-            parentNode.getChildren().remove(basename(abs));
-        }
+    // ---------------- 系统与资源命令 ----------------
+
+    private void registerSystemCommands() {
+        register("uname", (a, stdin, sys) -> {
+            List<String> args = Arrays.asList(a);
+            if (args.contains("-a")) {
+                return CommandResult.ok("Linux " + sys.hostname() + " 6.8.0-45-generic #45-Ubuntu SMP x86_64 GNU/Linux");
+            }
+            if (args.contains("-r")) {
+                return CommandResult.ok("6.8.0-45-generic");
+            }
+            return CommandResult.ok("Linux");
+        });
+
+        register("hostname", (a, stdin, sys) -> CommandResult.ok(sys.hostname()));
+
+        register("date", (a, stdin, sys) -> CommandResult.ok(LocalDateTime.now().format(DATE_FMT)));
+
+        register("uptime", (a, stdin, sys) -> {
+            double load = sys.cpuUsagePercent() / 20.0;
+            return CommandResult.ok(String.format(" 09:30:00 up 2 days,  3:15,  1 user,  load average: %.2f, %.2f, %.2f",
+                    load, load * 0.9, load * 0.8));
+        });
+
+        register("free", (a, stdin, sys) -> {
+            boolean human = Arrays.asList(a).contains("-h");
+            long total = (long) sys.memTotalMb();
+            long used = (long) sys.memUsedMb();
+            long free = total - used;
+            return CommandResult.ok(String.format(
+                    "               total        used        free\nMem:  %12s %11s %11s\nSwap: %12s %11s %11s\n",
+                    human ? humanMb(total) : String.valueOf(total),
+                    human ? humanMb(used) : String.valueOf(used),
+                    human ? humanMb(free) : String.valueOf(free),
+                    human ? "2.0G" : "2048", human ? "0B" : "0", human ? "2.0G" : "2048"));
+        });
+
+        register("top", (a, stdin, sys) -> {
+            double cpu = sys.cpuUsagePercent();
+            double memTotal = sys.memTotalMb();
+            double memUsed = sys.memUsedMb();
+            StringBuilder sb = new StringBuilder();
+            sb.append(String.format("top - %s up 2 days,  3:15,  1 user,  load average: %.2f, %.2f, %.2f%n",
+                    LocalDateTime.now().format(DATE_FMT), cpu / 20.0, cpu / 22.0, cpu / 25.0));
+            sb.append(String.format("%%Cpu(s): %5.1f us, %5.1f sy,  0.0 ni, %5.1f id%n", cpu * 0.6, cpu * 0.4, 100 - cpu));
+            sb.append(String.format("MiB Mem : %8.1f total, %8.1f free, %8.1f used%n", memTotal, memTotal - memUsed, memUsed));
+            sb.append("\n    PID USER      PR  NI    VIRT    RES    SHR S  %CPU %MEM     TIME+ COMMAND\n");
+            List<SimProcess> procs = sys.getProcesses().getProcesses();
+            for (int i = 0; i < Math.min(procs.size(), 10); i++) {
+                SimProcess p = procs.get(i);
+                sb.append(String.format("%7d %-8s 20   0 102400 %6.0f   8000 S %5.1f %4.1f 0:00.00 %s%n",
+                        p.pid(), p.user(), p.mem(), p.cpu(), p.mem() * 100.0 / Math.max(1.0, memTotal), p.command()));
+            }
+            return CommandResult.ok(sb.toString());
+        });
+
+        register("ps", (a, stdin, sys) -> {
+            boolean aux = Arrays.asList(a).contains("aux");
+            double memTotal = sys.memTotalMb();
+            StringBuilder sb = new StringBuilder();
+            if (aux) {
+                sb.append("USER       PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND\n");
+            } else {
+                sb.append("    PID TTY          TIME CMD\n");
+            }
+            for (SimProcess p : sys.getProcesses().getProcesses()) {
+                if (aux) {
+                    sb.append(String.format("%-10s %6d %4.1f %4.1f 102400 8000 ?       Ss   09:00   0:00 %s%n",
+                            p.user(), p.pid(), p.cpu(), p.mem() * 100.0 / Math.max(1.0, memTotal), p.command()));
+                } else {
+                    sb.append(String.format("%7d ?        00:00:00 %s%n", p.pid(), p.command()));
+                }
+            }
+            return CommandResult.ok(sb.toString());
+        });
+
+        register("kill", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                throw new CmdError("kill: usage: kill <pid>");
+            }
+            String arg = a[a.length - 1];
+            try {
+                int pid = Integer.parseInt(arg);
+                if (sys.getProcesses().kill(pid)) {
+                    return CommandResult.ok("");
+                }
+                throw new CmdError("kill: (" + pid + ") - No such process");
+            } catch (NumberFormatException e) {
+                throw new CmdError("kill: failed to parse argument: '" + arg + "'");
+            }
+        });
+
+        register("vmstat", (a, stdin, sys) -> {
+            double cpu = sys.cpuUsagePercent();
+            double memTotal = sys.memTotalMb();
+            double memUsed = sys.memUsedMb();
+            double swapUsed = memUsed > memTotal * 0.8 ? memUsed - memTotal * 0.8 : 0;
+            return CommandResult.ok(String.format(
+                    "procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----%n"
+                            + " r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st%n"
+                            + " 1  0   %5.0f %6.0f   8000  12000    0    0    10    20  100  150 %2.0f %2.0f %2.0f  0  0%n",
+                    swapUsed, memTotal - memUsed, cpu * 0.6, cpu * 0.4, 100 - cpu));
+        });
+
+        register("lscpu", (a, stdin, sys) -> {
+            int cpus = sys.getResources().getCpuCount();
+            StringBuilder sb = new StringBuilder();
+            sb.append("Architecture:             x86_64\n");
+            sb.append("CPU op-mode(s):           32-bit, 64-bit\n");
+            sb.append("CPU(s):                   ").append(cpus).append('\n');
+            sb.append("Thread(s) per core:       1\n");
+            sb.append("Core(s) per socket:       ").append(cpus).append('\n');
+            sb.append("Model name:               Intel(R) Xeon(R) Gold 6230 CPU @ 2.10GHz\n");
+            return CommandResult.ok(sb.toString());
+        });
+
+        register("lsblk", (a, stdin, sys) -> {
+            double sizeG = sys.diskTotalMb() / 1024.0;
+            return CommandResult.ok(String.format(
+                    "NAME   MAJ:MIN RM   SIZE RO TYPE MOUNTPOINTS%nsda      8:0    0 %6.1fG  0 disk %nsda1     8:1    0 %6.1fG  0 part /%n",
+                    sizeG, sizeG));
+        });
+
+        register("history", (a, stdin, sys) -> {
+            List<String> h = sys.getHistory();
+            int end = Math.max(0, h.size() - 1);
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < end; i++) {
+                sb.append(String.format("%4d  %s%n", i + 1, h.get(i)));
+            }
+            return CommandResult.ok(sb.toString());
+        });
     }
 
-    private String human(long mb) {
-        if (mb >= 1024) {
-            double gb = mb / 1024.0;
-            return gb >= 10 ? String.format("%.0fG", gb) : String.format("%.1fG", gb);
+    // ---------------- 服务管理命令 ----------------
+
+    private void registerServiceCommands() {
+        register("systemctl", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                throw new CmdError("systemctl: missing operation");
+            }
+            String op = a[0];
+            if ("status".equals(op)) {
+                return systemctlStatus(a, sys);
+            }
+            if ("start".equals(op) || "stop".equals(op) || "restart".equals(op)) {
+                if (a.length < 2) {
+                    throw new CmdError("systemctl: missing unit");
+                }
+                String unit = a[1];
+                if (sys.getServices().state(unit) == null) {
+                    throw new CmdError("Unit " + unit + ".service could not be found.");
+                }
+                if ("start".equals(op)) {
+                    sys.startService(unit);
+                } else if ("stop".equals(op)) {
+                    sys.stopService(unit);
+                } else {
+                    sys.restartService(unit);
+                }
+                return CommandResult.ok("");
+            }
+            if ("enable".equals(op) || "disable".equals(op)) {
+                if (a.length < 2) {
+                    throw new CmdError("systemctl: missing unit");
+                }
+                VirtualServiceManager.ServiceState st = sys.getServices().state(a[1]);
+                if (st == null) {
+                    throw new CmdError("Unit " + a[1] + ".service could not be found.");
+                }
+                st.setEnabled("enable".equals(op));
+                return CommandResult.ok("");
+            }
+            if ("is-active".equals(op)) {
+                if (a.length < 2) {
+                    throw new CmdError("systemctl: missing unit");
+                }
+                return sys.isServiceActive(a[1]) ? CommandResult.ok("active") : CommandResult.error("inactive");
+            }
+            throw new CmdError("systemctl: unknown operation '" + op + "'");
+        });
+
+        register("service", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                StringBuilder sb = new StringBuilder();
+                for (VirtualServiceManager.ServiceState st : sys.getServices().list()) {
+                    sb.append(" [ ").append(st.isRunning() ? "+" : "-").append(" ]  ").append(st.getName()).append('\n');
+                }
+                return CommandResult.ok(sb.toString());
+            }
+            if (a.length < 2) {
+                throw new CmdError("service: missing operation");
+            }
+            String unit = a[0];
+            String op = a[1];
+            VirtualServiceManager.ServiceState st = sys.getServices().state(unit);
+            if (st == null) {
+                throw new CmdError("service: unrecognized service '" + unit + "'");
+            }
+            if ("status".equals(op)) {
+                return CommandResult.ok(unit + " is " + (st.isRunning() ? "running" : "not running"));
+            }
+            if ("start".equals(op)) {
+                sys.startService(unit);
+                return CommandResult.ok("Starting " + unit + " ... done");
+            }
+            if ("stop".equals(op)) {
+                sys.stopService(unit);
+                return CommandResult.ok("Stopping " + unit + " ... done");
+            }
+            if ("restart".equals(op)) {
+                sys.restartService(unit);
+                return CommandResult.ok("Restarting " + unit + " ... done");
+            }
+            throw new CmdError("service: unsupported operation '" + op + "'");
+        });
+
+        register("journalctl", (a, stdin, sys) -> {
+            String unit = null;
+            int tail = -1;
+            for (int i = 0; i < a.length; i++) {
+                if ("-u".equals(a[i]) && i + 1 < a.length) {
+                    unit = a[++i];
+                } else if ("-n".equals(a[i]) && i + 1 < a.length) {
+                    tail = Integer.parseInt(a[++i]);
+                } else if (a[i].startsWith("-n")) {
+                    tail = Integer.parseInt(a[i].substring(2));
+                }
+            }
+            List<VirtualLogManager.LogEntry> entries = sys.getLogs().query(unit);
+            int from = tail > 0 ? Math.max(0, entries.size() - tail) : 0;
+            StringBuilder sb = new StringBuilder();
+            for (int i = from; i < entries.size(); i++) {
+                sb.append(entries.get(i).format()).append('\n');
+            }
+            return CommandResult.ok(sb.toString());
+        });
+    }
+
+    private CommandResult systemctlStatus(String[] a, SimulatedSystem sys) {
+        String unit = a.length > 1 ? a[1] : null;
+        if (unit == null) {
+            StringBuilder sb = new StringBuilder();
+            for (VirtualServiceManager.ServiceState st : sys.getServices().list()) {
+                sb.append(st.getName()).append(".service - ").append(st.getDescription()).append('\n');
+                sb.append("   Loaded: loaded (/etc/systemd/system/").append(st.getName()).append(".service; enabled)\n");
+                sb.append("   Active: ").append(st.isRunning() ? "active (running)" : "inactive (dead)").append('\n');
+                sb.append('\n');
+            }
+            return CommandResult.ok(sb.toString());
         }
-        return mb + "M";
+        VirtualServiceManager.ServiceState st = sys.getServices().state(unit);
+        if (st == null) {
+            throw new CmdError("Unit " + unit + ".service could not be found.");
+        }
+        String health = sys.serviceHealth(unit);
+        StringBuilder sb = new StringBuilder();
+        sb.append("● ").append(unit).append(".service - ").append(st.getDescription()).append('\n');
+        sb.append("   Loaded: loaded (/etc/systemd/system/").append(unit).append(".service; enabled)\n");
+        sb.append("   Active: ").append(st.isRunning() ? "active (running)" : "inactive (dead)").append('\n');
+        if (st.isRunning()) {
+            for (SimProcess p : sys.getProcesses().findByPattern(unit)) {
+                sb.append("   Main PID: ").append(p.pid()).append(" (").append(unit).append(")\n");
+                break;
+            }
+        }
+        if (!st.getPorts().isEmpty()) {
+            sb.append("   Listening: ").append(st.getPorts()).append('\n');
+        }
+        if (health.startsWith("degraded")) {
+            sb.append("   Health: degraded（依赖服务未就绪：" + health.substring("degraded:".length()) + "）\n");
+        }
+        return CommandResult.ok(sb.toString());
+    }
+
+    // ---------------- 网络命令 ----------------
+
+    private void registerNetworkCommands() {
+        register("ip", (a, stdin, sys) -> {
+            StringBuilder sb = new StringBuilder();
+            for (VirtualNetworkManager.NetInterface ni : sys.getNetwork().getInterfaces()) {
+                sb.append("2: ").append(ni.getName()).append(": <BROADCAST,MULTICAST,UP> mtu 1500\n");
+                sb.append("    inet ").append(ni.getIp()).append("/24 brd 192.168.10.255 scope global ").append(ni.getName()).append('\n');
+            }
+            return CommandResult.ok(sb.toString());
+        });
+
+        register("ss", (a, stdin, sys) -> {
+            List<Integer> ports = sys.listeningPorts();
+            StringBuilder sb = new StringBuilder();
+            sb.append("State      Recv-Q Send-Q Local Address:Port  Peer Address:Port Process\n");
+            for (int p : ports) {
+                sb.append(String.format("LISTEN     0      128          0.0.0.0:%-14d 0.0.0.0:*%n", p));
+            }
+            return CommandResult.ok(sb.toString());
+        });
+
+        register("netstat", (a, stdin, sys) -> {
+            List<Integer> ports = sys.listeningPorts();
+            StringBuilder sb = new StringBuilder();
+            sb.append("Active Internet connections (only servers)\nProto Recv-Q Send-Q Local Address           Foreign Address         State\n");
+            for (int p : ports) {
+                sb.append(String.format("tcp        0      0 0.0.0.0:%-18d 0.0.0.0:*               LISTEN%n", p));
+            }
+            return CommandResult.ok(sb.toString());
+        });
+
+        register("ping", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                throw new CmdError("ping: usage: ping <host>");
+            }
+            String host = a[0];
+            String ip = sys.resolveHost(host);
+            boolean local = host.equals(sys.hostname()) || host.equals(sys.primaryIp()) || host.equals("localhost");
+            if (ip == null && !local) {
+                throw new CmdError("ping: " + host + ": Name or service not known");
+            }
+            if (ip == null) {
+                ip = sys.primaryIp();
+            }
+            double lat = sys.getNetwork().getLatencyMs();
+            StringBuilder sb = new StringBuilder();
+            sb.append("PING ").append(host).append(" (").append(ip).append(") 56(84) bytes of data.\n");
+            for (int i = 1; i <= 3; i++) {
+                sb.append(String.format("64 bytes from %s: icmp_seq=%d ttl=64 time=%.2f ms%n", ip, i, lat));
+            }
+            sb.append("\n--- ").append(host).append(" ping statistics ---\n");
+            sb.append("3 packets transmitted, 3 received, 0% packet loss\n");
+            return CommandResult.ok(sb.toString());
+        });
+
+        register("curl", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                throw new CmdError("curl: try 'curl --help'");
+            }
+            String url = a[a.length - 1];
+            String rest = url.replaceFirst("^https?://", "");
+            int slash = rest.indexOf('/');
+            String path = "/";
+            if (slash >= 0) {
+                path = rest.substring(slash);
+                rest = rest.substring(0, slash);
+            }
+            String host = rest;
+            int port = 80;
+            int colon = rest.indexOf(':');
+            if (colon >= 0) {
+                host = rest.substring(0, colon);
+                port = Integer.parseInt(rest.substring(colon + 1));
+            }
+            boolean local = host.equals(sys.hostname()) || host.equals(sys.primaryIp()) || host.equals("localhost") || host.equals("127.0.0.1");
+            boolean portOpen;
+            if (local) {
+                portOpen = sys.listeningPorts().contains(port);
+            } else {
+                if (sys.resolveHost(host) == null) {
+                    throw new CmdError("curl: (6) Could not resolve host: " + host);
+                }
+                portOpen = true;
+            }
+            if (!portOpen) {
+                throw new CmdError("curl: (7) Failed to connect to " + host + " port " + port + ": Connection refused");
+            }
+            return CommandResult.ok("<html><body><h1>" + host + " - " + (port == 80 ? "nginx" : "service") + "</h1><p>OK</p></body></html>");
+        });
+
+        register("nslookup", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                throw new CmdError("nslookup: missing host");
+            }
+            String host = a[0];
+            String ip = sys.resolveHost(host);
+            if (ip == null) {
+                return CommandResult.error("** server can't find " + host + ": NXDOMAIN");
+            }
+            return CommandResult.ok("Server:\t\t127.0.0.53\nAddress:\t127.0.0.53#53\n\nName:\t" + host + "\nAddress: " + ip + "\n");
+        });
+
+        register("traceroute", (a, stdin, sys) -> {
+            if (a.length == 0) {
+                throw new CmdError("traceroute: missing host");
+            }
+            String host = a[0];
+            String ip = sys.resolveHost(host);
+            if (ip == null) {
+                ip = "192.168.10.1";
+            }
+            StringBuilder sb = new StringBuilder();
+            sb.append("traceroute to ").append(host).append(" (").append(ip).append("), 30 hops max\n");
+            sb.append(" 1  192.168.10.1  0.50 ms\n");
+            sb.append(" 2  ").append(ip).append("  1.20 ms\n");
+            return CommandResult.ok(sb.toString());
+        });
+    }
+
+    // ---------------- 终端命令 ----------------
+
+    private void registerTerminalCommands() {
+        register("clear", (a, stdin, sys) -> CommandResult.ok(""));
+        register("exit", (a, stdin, sys) -> CommandResult.ok(""));
+        register("help", (a, stdin, sys) -> {
+            List<String> names = commandNames();
+            StringBuilder sb = new StringBuilder();
+            sb.append("MedOps Lab 模拟环境可用命令：\n");
+            for (int i = 0; i < names.size(); i++) {
+                sb.append(String.format("%-16s", names.get(i)));
+                if ((i + 1) % 5 == 0) {
+                    sb.append('\n');
+                }
+            }
+            sb.append('\n');
+            sb.append("提示：支持管道 | 与重定向 >、>>。所有命令仅在虚拟系统中执行。\n");
+            return CommandResult.ok(sb.toString());
+        });
     }
 }

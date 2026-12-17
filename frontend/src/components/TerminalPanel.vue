@@ -40,6 +40,8 @@ function connect() {
       } else if (msg.type === 'prompt') {
         currentPrompt = msg.text
         term?.write(msg.text)
+      } else if (msg.type === 'clear') {
+        term?.clear()
       }
     } catch {
       term?.write(ev.data as string)

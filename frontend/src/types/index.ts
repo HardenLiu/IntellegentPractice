@@ -133,6 +133,12 @@ export interface LabEnvironment {
   code: string
   type: string
   description: string
+  hostname: string | null
+  ip: string | null
+  os: string | null
+  cpu: number | null
+  memoryMb: number | null
+  diskMb: number | null
   taskCount: number
 }
 
@@ -142,6 +148,9 @@ export interface LabTask {
   title: string
   description: string
   objective: string
+  background: string | null
+  symptom: string | null
+  hints: string | null
   score: number
   difficultyLevel: string
   sortOrder: number
@@ -165,5 +174,53 @@ export interface LabOperation {
   output: string
   exitCode: number
   isCorrect: number
+  createdAt: string
+}
+
+export interface ScoreDetail {
+  score: number
+  completed: boolean
+  stateScore: number
+  stateTotal: number
+  operationScore: number
+  operationTotal: number
+  diagnosisScore: number
+  diagnosisTotal: number
+  verifyScore: number
+  verifyTotal: number
+  unmetConditions: string[]
+  solution: string | null
+}
+
+export interface ServiceState {
+  name: string
+  description: string
+  running: boolean
+  enabled: boolean
+  health: string
+  ports: number[]
+}
+
+export interface ServerState {
+  environmentName: string
+  environmentCode: string
+  hostname: string
+  ip: string
+  os: string
+  cpuCount: number
+  cpuUsage: number
+  memTotalMb: number
+  memUsedMb: number
+  diskTotalMb: number
+  diskUsedMb: number
+  currentUser: string
+  cwd: string
+  services: ServiceState[]
+  listeningPorts: number[]
+}
+
+export interface LabSnapshot {
+  id: number
+  name: string
   createdAt: string
 }

@@ -125,3 +125,45 @@ export interface Dashboard {
   hospitalSystems: HospitalSystem[]
   suggestions: string[]
 }
+
+// 实验室
+export interface LabEnvironment {
+  id: number
+  name: string
+  code: string
+  type: string
+  description: string
+  taskCount: number
+}
+
+export interface LabTask {
+  id: number
+  environmentId: number
+  title: string
+  description: string
+  objective: string
+  score: number
+  difficultyLevel: string
+  sortOrder: number
+}
+
+export interface LabSession {
+  id: number
+  environmentId: number
+  environmentName: string | null
+  taskId: number | null
+  taskTitle: string | null
+  status: string
+  startedAt: string
+  endedAt: string | null
+  score: number | null
+}
+
+export interface LabOperation {
+  id: number
+  command: string
+  output: string
+  exitCode: number
+  isCorrect: number
+  createdAt: string
+}

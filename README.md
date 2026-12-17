@@ -2,7 +2,7 @@
 
 一个面向智慧医疗运维工程师的 **学习、实操、故障模拟与面试训练** Web 平台。用户通过浏览器即可模拟医院信息化运维环境，学习 Linux、网络、数据库、Java 应用、Docker、监控、医疗信息系统、安全运维与故障应急处理。
 
-> 当前进度：**第一阶段（项目骨架 + 认证 + 学习首页 + 知识库 + 学习路线）已完成并通过测试。**
+> 当前进度：**第二阶段（Linux 命令模拟器与交互式终端）已完成；第一阶段（项目骨架 + 认证 + 学习首页 + 知识库 + 学习路线）已完成并通过测试。**
 
 ## 技术栈
 
@@ -25,7 +25,7 @@ MedOps-Lab/
 │   │   ├── config/          # Security、MyBatis-Plus、WebSocket、数据初始化
 │   │   ├── entity/          # 17 张表实体
 │   │   ├── mapper/          # MyBatis-Plus Mapper
-│   │   └── module/          # 业务模块（auth / knowledge / learning / dashboard）
+│   │   └── module/          # 业务模块（auth / knowledge / learning / dashboard / lab）
 │   └── src/main/resources/
 │       ├── db/migration/    # Flyway 迁移脚本
 │       └── application.yml
@@ -95,7 +95,7 @@ Flyway 管理数据库版本，共 17 张表：
 | 阶段 | 内容 | 状态 |
 | --- | --- | --- |
 | Phase 1 | 项目骨架、认证、学习首页、知识库、学习路线、数据库设计 | ✅ 已完成 |
-| Phase 2 | Linux 命令模拟器与交互式终端 | ⏳ 待开发 |
+| Phase 2 | Linux 命令模拟器与交互式终端 | ✅ 已完成 |
 | Phase 3 | 网络 / MySQL / Java / Docker 训练模块 | ⏳ 待开发 |
 | Phase 4 | 智慧医疗知识中心与医院系统拓扑 | ⏳ 待开发 |
 | Phase 5 | 故障模拟引擎与 20+ 故障场景 | ⏳ 待开发 |

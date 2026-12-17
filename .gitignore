@@ -25,5 +25,8 @@ logs/
 
 # Env / secrets
 .env
-.env.*
+.env.local
+.env.*.local
 !.env.example
+!.env.development
+!.env.production

@@ -1,0 +1,63 @@
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: medops-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root123}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-medops}
+      MYSQL_USER: ${MYSQL_USER:-medops}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-medops123}
+      TZ: Asia/Shanghai
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-time-zone=+08:00
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p${MYSQL_ROOT_PASSWORD:-root123}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - medops-net
+
+  backend:
+    build: ./backend
+    container_name: medops-backend
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_NAME: ${MYSQL_DATABASE:-medops}
+      DB_USER: ${MYSQL_USER:-medops}
+      DB_PASSWORD: ${MYSQL_PASSWORD:-medops123}
+      JWT_SECRET: ${JWT_SECRET:-medops-lab-prod-secret-please-change-this-value-0123456789}
+      TZ: Asia/Shanghai
+    ports:
+      - "8080:8080"
+    networks:
+      - medops-net
+
+  frontend:
+    build: ./frontend
+    container_name: medops-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "80:80"
+    networks:
+      - medops-net
+
+volumes:
+  mysql_data:
+
+networks:
+  medops-net:
+    driver: bridge

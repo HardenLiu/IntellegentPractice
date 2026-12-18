@@ -278,6 +278,19 @@ class LinuxCommandEngineTest {
     }
 
     @Test
+    void suToRootThenLsWorks() {
+        assertEquals(0, run("su").exitCode());
+        assertEquals("/root", run("pwd").output());
+        assertEquals(0, run("ls").exitCode());
+    }
+
+    @Test
+    void llIsAliasForLsLongFormat() {
+        assertEquals(0, run("ll").exitCode());
+        assertTrue(run("ll").output().contains("-rw-r--r--"));
+    }
+
+    @Test
     void threeEnvironmentsAreIndependent() {
         SimulatedSystem lis = SimulatedSystem.create("lis-server");
         SimulatedSystem pacs = SimulatedSystem.create("pacs-server");

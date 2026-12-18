@@ -91,6 +91,11 @@ public class SimulatedSystem {
         home.addChild(operatorHome);
         root.addChild(home);
 
+        // root 用户家目录 /root
+        VfsNode rootHome = VfsNode.dir("root", "root", "root", 0700);
+        rootHome.addChild(VfsNode.file(".bashrc", "# ~/.bashrc for root\n", "root", "root", 0644));
+        root.addChild(rootHome);
+
         VfsNode opt = VfsNode.dir("opt", 0755);
         root.addChild(opt);
         root.addChild(VfsNode.dir("tmp", 01777));

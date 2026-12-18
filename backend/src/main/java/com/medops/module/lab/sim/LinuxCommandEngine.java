@@ -237,6 +237,14 @@ public class LinuxCommandEngine {
             return CommandResult.ok(sb.toString());
         });
 
+        // ll = ls -l（常见别名）
+        register("ll", (a, stdin, sys) -> {
+            String[] merged = new String[a.length + 1];
+            merged[0] = "-l";
+            System.arraycopy(a, 0, merged, 1, a.length);
+            return handlers.get("ls").run(merged, stdin, sys);
+        });
+
         register("cd", (a, stdin, sys) -> {
             String target;
             if (a.length == 0) {

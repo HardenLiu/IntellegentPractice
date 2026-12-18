@@ -55,7 +55,12 @@
             <router-link to="/learning-paths" class="title-link">查看全部 →</router-link>
           </h3>
           <div class="path-list">
-            <div v-for="p in dashboard.paths" :key="p.pathId" class="path-item">
+            <div
+              v-for="p in dashboard.paths"
+              :key="p.pathId"
+              class="path-item"
+              @click="router.push(`/learning-paths/${p.pathId}`)"
+            >
               <div class="path-item__head">
                 <span class="path-item__name">{{ p.pathName }}</span>
                 <span class="text-muted mono">{{ p.completedModules }}/{{ p.totalModules }}</span>
@@ -227,6 +232,17 @@ function goModule(m: PendingModule) {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.path-item {
+  cursor: pointer;
+  padding: 8px 10px;
+  border-radius: 6px;
+  transition: background-color 0.15s;
+}
+
+.path-item:hover {
+  background: var(--medops-panel-2);
 }
 
 .path-item__head {

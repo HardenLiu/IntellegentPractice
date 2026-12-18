@@ -657,6 +657,8 @@ function fmtMb(mb: number) {
 .terminal-body {
   flex: 1;
   min-height: 0;
+  position: relative;
+  overflow: hidden;
 }
 
 .score-dialog {

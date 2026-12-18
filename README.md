@@ -89,7 +89,7 @@ Flyway 管理数据库版本（V1～V5），共 22 张表：
 `interview_question`、`exam_record`、`user_answer_record`、`user_ability_score`、`user_error_record`、
 `ticket`、`monitoring_alert`、`monitoring_alert_rule`、`operation_log`。
 
-种子数据：7 条学习路线、21 个模块、8 个 Linux 知识点、14 道面试题、8 个实验室环境（HIS / LIS / PACS / MySQL / Java / Docker / 医院核心 / 网络）、36 个实验任务、9 个故障演练场景。
+种子数据：7 条学习路线、21 个模块（每个模块均含知识点，共 57 条）、14 道面试题、8 个实验室环境（HIS / LIS / PACS / MySQL / Java / Docker / 医院核心 / 网络）、36 个实验任务、9 个故障演练场景。
 
 ## 功能规划与进度
 

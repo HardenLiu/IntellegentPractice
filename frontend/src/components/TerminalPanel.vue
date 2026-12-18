@@ -189,13 +189,10 @@ onBeforeUnmount(() => {
 .terminal-panel {
   position: absolute;
   inset: 0;
-  width: 100%;
-  height: 100%;
   background: #0a1211;
 }
 
 .terminal-panel :deep(.xterm) {
   height: 100%;
-  padding: 12px 10px 10px;
 }
 </style>

@@ -24,7 +24,10 @@ services:
       - medops-net
 
   backend:
-    build: ./backend
+    build:
+      context: ./backend
+      additional_contexts:
+        - m2repo=/home/administrator/.m2/repository
     container_name: medops-backend
     restart: unless-stopped
     depends_on:

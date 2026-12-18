@@ -1,10 +1,11 @@
 # 构建阶段
+# 复用宿主机 Maven 本地仓库（通过 docker-compose 的 additional_contexts 注入 m2repo）
 FROM maven:3.9-eclipse-temurin-21 AS build
 WORKDIR /app
 COPY pom.xml .
-RUN mvn -q -B dependency:go-offline || true
+RUN --mount=type=bind,from=m2repo,target=/root/.m2/repository mvn -q -B dependency:go-offline || true
 COPY src ./src
-RUN mvn -q -B clean package -DskipTests
+RUN --mount=type=bind,from=m2repo,target=/root/.m2/repository mvn -q -B clean package -DskipTests
 
 # 运行阶段
 FROM eclipse-temurin:21-jre

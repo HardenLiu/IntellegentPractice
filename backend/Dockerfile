@@ -9,7 +9,12 @@ RUN mvn -q -B clean package -DskipTests
 # 运行阶段
 FROM eclipse-temurin:21-jre
 WORKDIR /app
-RUN useradd -r -u 1000 medops || true
+# eclipse-temurin 精简镜像不含 useradd，需显式安装 passwd 再创建非 root 用户
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends passwd \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 1000 medops \
+    && useradd -u 1000 -g medops -s /bin/sh medops
 COPY --from=build /app/target/*.jar app.jar
 USER medops
 EXPOSE 8080

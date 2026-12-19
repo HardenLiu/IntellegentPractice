@@ -9,7 +9,7 @@ import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { getToken } from '@/api/request'
 
-const props = defineProps<{ sessionId?: number | null }>()
+const props = defineProps<{ sessionId?: number | null; envCode?: string | null }>()
 
 const terminalRef = ref<HTMLDivElement | null>(null)
 
@@ -30,6 +30,9 @@ function connect() {
   let url = `${proto}//${location.host}/ws/terminal?token=${encodeURIComponent(token)}`
   if (props.sessionId) {
     url += `&sessionId=${props.sessionId}`
+  } else if (props.envCode) {
+    // 自由练习：告诉后端当前页面是哪个环境，终端才不会落到默认的 HIS
+    url += `&env=${encodeURIComponent(props.envCode)}`
   }
   ws = new WebSocket(url)
   ws.onmessage = (ev) => {
@@ -169,7 +172,7 @@ onMounted(() => {
   window.addEventListener('resize', onWindowResize)
 })
 
-watch(() => props.sessionId, () => {
+watch(() => [props.sessionId, props.envCode], () => {
   term?.reset()
   resetLine()
   currentPrompt = ''

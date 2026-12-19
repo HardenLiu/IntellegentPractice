@@ -13,8 +13,9 @@ export function apiStartSession(environmentId: number, taskId?: number | null) {
   return post<LabSession>('/labs/sessions', { environmentId, taskId })
 }
 
-export function apiActiveSession() {
-  return get<LabSession | null>('/labs/sessions/active')
+export function apiActiveSession(environmentId?: number | null) {
+  const query = environmentId == null ? '' : `?environmentId=${environmentId}`
+  return get<LabSession | null>(`/labs/sessions/active${query}`)
 }
 
 export function apiFinishSession(sessionId: number) {

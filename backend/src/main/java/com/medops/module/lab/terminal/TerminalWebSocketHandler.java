@@ -54,8 +54,16 @@ public class TerminalWebSocketHandler extends TextWebSocketHandler {
         }
         Long labSessionId = resolveSessionId(session);
         SimulatedSystem system = resolveSystem(userId, labSessionId);
+        if (system == null && labSessionId != null) {
+            // 指定了会话但状态已失效：明确告知，而不是静默回落到其他环境
+            send(session, "output", "当前实验会话已失效，请在实验页面重新开始任务或进入自由练习。\r\n");
+            send(session, "prompt", "not-connected> ");
+            states.put(session.getId(), new TerminalState(null, userId, labSessionId));
+            return;
+        }
         if (system == null) {
-            system = SimulatedSystem.createDefault();
+            // 自由练习：按页面所选环境创建，避免「页面是 PACS、终端却是 HIS」
+            system = SimulatedSystem.create(resolveEnvCode(session));
         }
         states.put(session.getId(), new TerminalState(system, userId, labSessionId));
         send(session, "output", WELCOME);
@@ -91,12 +99,19 @@ public class TerminalWebSocketHandler extends TextWebSocketHandler {
         }
         if (trimmed.length() > MAX_COMMAND_LENGTH) {
             send(session, "output", "bash: command too long (max " + MAX_COMMAND_LENGTH + ")\r\n");
-            send(session, "prompt", prompt(state.system()));
+            send(session, "prompt", state.system() == null ? "not-connected> " : prompt(state.system()));
+            return;
+        }
+        // 会话可能被重置/恢复快照/重新开始：每次命令前重新取最新状态，避免终端操作过期状态
+        SimulatedSystem system = refreshSystem(session, state);
+        if (system == null) {
+            send(session, "output", "当前没有可用的实验会话，请在实验页面开始任务或进入自由练习。\r\n");
+            send(session, "prompt", "not-connected> ");
             return;
         }
         CommandResult result;
         synchronized (state) {
-            result = engine.execute(input, state.system());
+            result = engine.execute(input, system);
         }
         if (!result.output().isEmpty()) {
             send(session, "output", result.output().replace("\n", "\r\n"));
@@ -105,7 +120,22 @@ public class TerminalWebSocketHandler extends TextWebSocketHandler {
             labService.recordOperation(state.labSessionId(), state.userId(), trimmed,
                     result.output(), result.exitCode());
         }
-        send(session, "prompt", prompt(state.system()));
+        send(session, "prompt", prompt(system));
+    }
+
+    /** 重新绑定最新会话状态；会话被重置或恢复快照后，终端应立即操作新状态。 */
+    private SimulatedSystem refreshSystem(WebSocketSession session, TerminalState state) {
+        if (state.labSessionId() == null) {
+            return state.system();
+        }
+        SimulatedSystem latest = resolveSystem(state.userId(), state.labSessionId());
+        if (latest == null) {
+            return state.system();
+        }
+        if (latest != state.system()) {
+            states.put(session.getId(), new TerminalState(latest, state.userId(), state.labSessionId()));
+        }
+        return latest;
     }
 
     @Override
@@ -163,6 +193,12 @@ public class TerminalWebSocketHandler extends TextWebSocketHandler {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private String resolveEnvCode(WebSocketSession session) {
+        String query = session.getUri() == null ? "" : session.getUri().getQuery();
+        String value = queryParam(query, "env");
+        return value == null || value.isBlank() ? "his-server" : value;
     }
 
     private Long resolveSessionId(WebSocketSession session) {

@@ -3,6 +3,7 @@ package com.medops.module.lab.sim;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.List;
 import java.util.Set;
 
@@ -36,6 +37,9 @@ public final class SqlEngine {
             }
             if (u.startsWith("SHOW TABLES")) {
                 return showTables(state);
+            }
+            if (u.startsWith("SHOW GRANTS")) {
+                return showGrants(state);
             }
             if (u.startsWith("DESCRIBE ") || u.startsWith("DESC ")) {
                 return describe(state, s);
@@ -105,6 +109,17 @@ public final class SqlEngine {
             for (String t : db.getTables().keySet()) {
                 sb.append(t).append('\n');
             }
+        }
+        return sb.toString();
+    }
+
+    private static String showGrants(MysqlState state) {
+        StringBuilder sb = new StringBuilder("Grants for current user\n");
+        if (state.getUsers().isEmpty()) {
+            sb.append("GRANT USAGE ON *.* TO 'root'@'localhost'\n");
+        }
+        for (Map.Entry<String, String> e : state.getUsers().entrySet()) {
+            sb.append("GRANT ").append(e.getValue()).append(" TO '").append(e.getKey()).append("'\n");
         }
         return sb.toString();
     }
@@ -242,7 +257,7 @@ public final class SqlEngine {
         List<String> resultCols = new ArrayList<>(selectCols);
         if (right != null) {
             for (String c : right.getColumns()) {
-                if (!resultCols.contains(c)) {
+                if (resultCols.stream().noneMatch(x -> bare(x).equals(c))) {
                     resultCols.add(c);
                 }
             }
@@ -271,6 +286,14 @@ public final class SqlEngine {
         if (orderPart != null) {
             String orderCol = orderPart.replace("DESC", "").replace("ASC", "").trim();
             int oi = resultCols.indexOf(clean(orderCol));
+            if (oi < 0) {
+                for (int i = 0; i < resultCols.size(); i++) {
+                    if (bare(resultCols.get(i)).equals(bare(orderCol))) {
+                        oi = i;
+                        break;
+                    }
+                }
+            }
             boolean desc = orderPart.toUpperCase().contains("DESC");
             if (oi >= 0) {
                 int fi = oi;
@@ -394,10 +417,18 @@ public final class SqlEngine {
             return true;
         }
         int eq = on.indexOf('=');
+        if (eq < 0) {
+            return false;
+        }
         String lc = on.substring(0, eq).trim();
         String rc = on.substring(eq + 1).trim();
-        int li = lt.getColumns().indexOf(clean(lc.contains(".") ? lc.substring(lc.indexOf('.') + 1) : lc));
-        int ri = rt.getColumns().indexOf(clean(rc.contains(".") ? rc.substring(rc.indexOf('.') + 1) : rc));
+        // ON 条件两侧可能带别名限定（p.id=o.patient_id），按实际列名匹配，必要时交换左右
+        int li = lt.getColumns().indexOf(bare(lc));
+        int ri = rt.getColumns().indexOf(bare(rc));
+        if (li < 0 || ri < 0) {
+            li = lt.getColumns().indexOf(bare(rc));
+            ri = rt.getColumns().indexOf(bare(lc));
+        }
         if (li < 0 || ri < 0) {
             return false;
         }
@@ -420,9 +451,17 @@ public final class SqlEngine {
                 continue;
             }
             int opIdx = c.indexOf(op);
-            String col = clean(c.substring(0, opIdx).trim());
+            String col = bare(c.substring(0, opIdx).trim().replace("`", "").replace("'", "").replace("\"", ""));
             String val = c.substring(opIdx + op.length()).trim().replace("'", "").replace("\"", "");
             int ci = cols.indexOf(col);
+            if (ci < 0) {
+                for (int i = 0; i < cols.size(); i++) {
+                    if (bare(cols.get(i)).equals(col)) {
+                        ci = i;
+                        break;
+                    }
+                }
+            }
             if (ci < 0) {
                 return false;
             }
@@ -494,7 +533,18 @@ public final class SqlEngine {
     }
 
     private static String clean(String s) {
-        return s.trim().replace("`", "").replace("'", "").replace("\"", "");
+        return bare(s.trim().replace("`", "").replace("'", "").replace("\"", ""));
+    }
+
+    /** 去掉表别名与列限定符：p.name -> name，patients p -> patients。 */
+    private static String bare(String s) {
+        String t = s.trim();
+        int dot = t.indexOf('.');
+        if (dot >= 0) {
+            t = t.substring(dot + 1).trim();
+        }
+        int sp = t.indexOf(' ');
+        return sp > 0 ? t.substring(0, sp).trim() : t;
     }
 
     private static String token(String s, String prefix) {

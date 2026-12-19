@@ -47,8 +47,8 @@ public class LabController {
     }
 
     @GetMapping("/sessions/active")
-    public Result<SessionResponse> activeSession() {
-        return Result.success(labService.getActiveSession(SecurityUtils.getCurrentUserId()));
+    public Result<SessionResponse> activeSession(@RequestParam(required = false) Long environmentId) {
+        return Result.success(labService.getActiveSession(SecurityUtils.getCurrentUserId(), environmentId));
     }
 
     @PostMapping("/sessions/{sessionId}/finish")

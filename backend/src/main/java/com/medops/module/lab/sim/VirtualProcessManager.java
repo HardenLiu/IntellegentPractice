@@ -14,9 +14,22 @@ public class VirtualProcessManager {
     }
 
     public SimProcess spawn(String user, double cpu, double mem, String command) {
-        SimProcess p = new SimProcess(nextPid++, user, cpu, mem, command);
+        return spawn(user, cpu, mem, command, 0);
+    }
+
+    public SimProcess spawn(String user, double cpu, double mem, String command, int port) {
+        SimProcess p = new SimProcess(nextPid++, user, cpu, mem, command, port);
         processes.add(p);
         return p;
+    }
+
+    /** 监听指定端口的进程（没有则返回 null）。 */
+    public SimProcess findByPort(int port) {
+        return processes.stream().filter(p -> p.port() == port).findFirst().orElse(null);
+    }
+
+    public boolean portInUse(int port) {
+        return findByPort(port) != null;
     }
 
     public boolean kill(int pid) {

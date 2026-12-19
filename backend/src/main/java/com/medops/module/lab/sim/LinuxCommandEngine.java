@@ -51,10 +51,18 @@ public class LinuxCommandEngine {
         }
         sys.recordHistory(trimmed);
         LinuxCommandParser.ParsedLine parsed = LinuxCommandParser.parse(trimmed);
+        StringBuilder result = new StringBuilder();
         String stdin = null;
-        String result = "";
         int lastExit = 0;
+        boolean skip = false;
         for (LinuxCommandParser.Segment seg : parsed.getSegments()) {
+            if (skip) {
+                // && 短路：整条被跳过的命令（含其管道后续段）都不执行
+                if (seg.getNext() != LinuxCommandParser.Chain.PIPE) {
+                    skip = seg.getNext() == LinuxCommandParser.Chain.AND;
+                }
+                continue;
+            }
             List<String> argv = seg.getArgv();
             if (argv.isEmpty()) {
                 continue;
@@ -67,14 +75,16 @@ public class LinuxCommandEngine {
                 if (rr.exitCode() != 0) {
                     return rr;
                 }
-                result = "";
-                stdin = "";
-            } else {
-                result = out;
-                stdin = out;
+                out = "";
             }
+            boolean piped = seg.getNext() == LinuxCommandParser.Chain.PIPE;
+            stdin = piped ? out : null;
+            if (!piped) {
+                result.append(out);
+            }
+            skip = seg.getNext() == LinuxCommandParser.Chain.AND && lastExit != 0;
         }
-        return new CommandResult(result, lastExit);
+        return new CommandResult(result.toString(), lastExit);
     }
 
     private CommandResult dispatch(List<String> argv, String stdin, SimulatedSystem sys) {
@@ -95,6 +105,9 @@ public class LinuxCommandEngine {
         String target = seg.getRedirectTarget();
         if (target == null) {
             return CommandResult.error("bash: syntax error near unexpected token '" + seg.getRedirectOp() + "'");
+        }
+        if ("/dev/null".equals(target)) {
+            return CommandResult.ok("");
         }
         VfsNode file = sys.resolve(target);
         if (file == null) {
@@ -120,6 +133,103 @@ public class LinuxCommandEngine {
     }
 
     // ---------------- 通用辅助 ----------------
+
+    /** ls -l 的单行输出。 */
+    private static String longLine(VfsNode n, String name) {
+        return n.permissionString() + " 1 " + n.getOwner() + ' ' + n.getGroup()
+                + String.format(" %6d Dec 17 09:00 ", n.size()) + name + '\n';
+    }
+
+    private static final java.util.regex.Pattern IPV4 =
+            java.util.regex.Pattern.compile("\\d{1,3}(\\.\\d{1,3}){3}");
+
+    /** 解析命令参数里的目标主机：DNS/主机表优先，字面 IP 原样返回，未知主机返回 null。 */
+    private static String resolveTarget(SimulatedSystem sys, String host) {
+        String ip = sys.resolveHost(host);
+        if (ip == null && IPV4.matcher(host).matches()) {
+            return host;
+        }
+        return ip;
+    }
+
+    /** 占用端口的进程是否就是同一个应用（按 jar 名或应用名逐词比较）。 */
+    private static boolean isSameApp(String ownerCommand, String jarFile) {
+        String base = jarFile.substring(jarFile.lastIndexOf('/') + 1);
+        String appName = base.endsWith(".jar") ? base.substring(0, base.length() - 4) : base;
+        for (String token : ownerCommand.split("\\s+")) {
+            String t = token.substring(token.lastIndexOf('/') + 1);
+            if (t.equals(base) || t.equals(appName) || t.equals(appName + ".jar")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** JAR 的监听端口：优先取同目录 application.yml 的 server.port，默认 8080。 */
+    private static int jarPort(SimulatedSystem sys, String jarPath) {
+        VfsNode dir = sys.resolve(sys.parent(jarPath));
+        VfsNode config = dir == null ? null : dir.child("application.yml");
+        if (config != null && config.getContent() != null) {
+            for (String line : config.getContent().split("\n")) {
+                String t = line.trim();
+                if (t.startsWith("port:")) {
+                    try {
+                        return Integer.parseInt(t.substring("port:".length()).trim());
+                    } catch (NumberFormatException ignored) {
+                        // 配置异常时回退默认端口
+                    }
+                }
+            }
+        }
+        return 8080;
+    }
+
+    /** 监听端口对应的进程（ss -p / netstat -p 列），无进程归属时返回空串。 */
+    private static String portOwner(SimulatedSystem sys, int port) {
+        SimProcess p = sys.getProcesses().findByPort(port);
+        if (p == null) {
+            return "";
+        }
+        String name = p.command().split("\\s+")[0];
+        int slash = name.lastIndexOf('/');
+        return "users:((\"" + (slash >= 0 ? name.substring(slash + 1) : name) + "\",pid=" + p.pid() + "))";
+    }
+
+    /** 展开路径中的通配符（* 与 ?）；无通配符时原样返回。 */
+    private static List<String> expandPaths(SimulatedSystem sys, String raw) {
+        List<String> result = new ArrayList<>();
+        if (raw == null || raw.isEmpty()) {
+            return result;
+        }
+        if (raw.indexOf('*') < 0 && raw.indexOf('?') < 0) {
+            result.add(raw);
+            return result;
+        }
+        String dirPart = raw.contains("/") ? raw.substring(0, raw.lastIndexOf('/')) : ".";
+        String pattern = raw.substring(raw.lastIndexOf('/') + 1);
+        if (pattern.isEmpty()) {
+            result.add(raw);
+            return result;
+        }
+        VfsNode dir = sys.resolve(dirPart.isEmpty() ? "/" : dirPart);
+        if (dir == null || !dir.isDirectory()) {
+            result.add(raw);
+            return result;
+        }
+        List<String> matched = new ArrayList<>();
+        for (String name : dir.getChildren().keySet()) {
+            if (!name.startsWith(".") && globMatch(pattern, name)) {
+                matched.add(sys.joinPath(sys.absolute(dirPart.isEmpty() ? "/" : dirPart), name));
+            }
+        }
+        matched.sort(String::compareTo);
+        if (matched.isEmpty()) {
+            result.add(raw);
+            return result;
+        }
+        result.addAll(matched);
+        return result;
+    }
 
     private static List<String> linesOf(String s) {
         if (s == null || s.isEmpty()) {
@@ -203,35 +313,39 @@ public class LinuxCommandEngine {
         register("ls", (a, stdin, sys) -> {
             boolean longFmt = false;
             boolean all = false;
-            String path = null;
+            List<String> paths = new ArrayList<>();
             for (String x : a) {
                 if (x.startsWith("-") && x.length() > 1) {
                     if (x.contains("l")) longFmt = true;
                     if (x.contains("a")) all = true;
                 } else {
-                    path = x;
+                    paths.add(x);
                 }
             }
-            VfsNode dir = path == null ? sys.resolve(".") : sys.resolve(path);
-            if (dir == null) {
-                throw new CmdError("ls: cannot access '" + path + "': No such file or directory");
+            if (paths.isEmpty()) {
+                paths.add(".");
             }
-            if (!dir.isDirectory()) {
-                return CommandResult.ok(sys.basename(sys.absolute(path)));
-            }
-            List<String> names = new ArrayList<>(dir.getChildren().keySet());
-            if (!all) {
-                names.removeIf(n -> n.startsWith("."));
-            }
-            names.sort(String::compareTo);
             StringBuilder sb = new StringBuilder();
-            for (String name : names) {
-                VfsNode c = dir.child(name);
-                if (longFmt) {
-                    sb.append(c.permissionString()).append(" 1 ").append(c.getOwner()).append(' ').append(c.getGroup())
-                            .append(String.format(" %6d Dec 17 09:00 ", c.size())).append(name).append('\n');
-                } else {
-                    sb.append(name).append("  ");
+            for (String raw : paths) {
+                for (String path : expandPaths(sys, raw)) {
+                    VfsNode dir = sys.resolve(path);
+                    if (dir == null) {
+                        throw new CmdError("ls: cannot access '" + path + "': No such file or directory");
+                    }
+                    if (!dir.isDirectory()) {
+                        String name = sys.basename(sys.absolute(path));
+                        sb.append(longFmt ? longLine(dir, name) : name + "  ");
+                        continue;
+                    }
+                    List<String> names = new ArrayList<>(dir.getChildren().keySet());
+                    if (!all) {
+                        names.removeIf(n -> n.startsWith("."));
+                    }
+                    names.sort(String::compareTo);
+                    for (String name : names) {
+                        VfsNode c = dir.child(name);
+                        sb.append(longFmt ? longLine(c, name) : name + "  ");
+                    }
                 }
             }
             return CommandResult.ok(sb.toString());
@@ -554,29 +668,38 @@ public class LinuxCommandEngine {
         register("du", (a, stdin, sys) -> {
             boolean human = false;
             boolean summary = false;
-            String path = ".";
+            List<String> paths = new ArrayList<>();
             for (String x : a) {
-                if (x.startsWith("-")) {
+                if (x.startsWith("-") && x.length() > 1) {
                     if (x.contains("h")) human = true;
                     if (x.contains("s")) summary = true;
                 } else {
-                    path = x;
+                    paths.add(x);
                 }
             }
-            VfsNode n = sys.resolve(path);
-            if (n == null) {
-                throw new CmdError("du: cannot access '" + path + "': No such file or directory");
-            }
-            long bytes = nodeSize(n);
-            String out = human ? humanBytes(bytes) : String.valueOf((bytes + 1023) / 1024);
-            if (summary) {
-                return CommandResult.ok(out + "\t" + path + "\n");
+            if (paths.isEmpty()) {
+                paths.add(".");
             }
             StringBuilder sb = new StringBuilder();
-            sb.append((human ? humanBytes(bytes) : String.valueOf((bytes + 1023) / 1024))).append("\t").append(path).append('\n');
-            for (VfsNode c : n.getChildren().values()) {
-                long cb = nodeSize(c);
-                sb.append(human ? humanBytes(cb) : String.valueOf((cb + 1023) / 1024)).append("\t").append(sys.joinPath(path, c.getName())).append('\n');
+            for (String raw : paths) {
+                for (String path : expandPaths(sys, raw)) {
+                    VfsNode n = sys.resolve(path);
+                    if (n == null) {
+                        throw new CmdError("du: cannot access '" + path + "': No such file or directory");
+                    }
+                    long bytes = nodeSize(n);
+                    String out = human ? humanBytes(bytes) : String.valueOf((bytes + 1023) / 1024);
+                    if (summary || !n.isDirectory()) {
+                        sb.append(out).append("\t").append(path).append('\n');
+                        continue;
+                    }
+                    sb.append(out).append("\t").append(path).append('\n');
+                    for (VfsNode c : n.getChildren().values()) {
+                        long cb = nodeSize(c);
+                        sb.append(human ? humanBytes(cb) : String.valueOf((cb + 1023) / 1024))
+                                .append("\t").append(sys.joinPath(path, c.getName())).append('\n');
+                    }
+                }
             }
             return CommandResult.ok(sb.toString());
         });
@@ -999,6 +1122,7 @@ public class LinuxCommandEngine {
             if (!sys.getUsers().exists(target)) {
                 throw new CmdError("su: user " + target + " does not exist");
             }
+            sys.pushLogin();
             sys.getUsers().setCurrentUser(target);
             VirtualUser u = sys.getUsers().get(target);
             if (u != null && u.home() != null) {
@@ -1131,7 +1255,7 @@ public class LinuxCommandEngine {
             String arg = a[a.length - 1];
             try {
                 int pid = Integer.parseInt(arg);
-                if (sys.getProcesses().kill(pid)) {
+                if (sys.killProcess(pid)) {
                     return CommandResult.ok("");
                 }
                 throw new CmdError("kill: (" + pid + ") - No such process");
@@ -1198,10 +1322,15 @@ public class LinuxCommandEngine {
                     throw new CmdError("systemctl: missing unit");
                 }
                 String unit = a[1];
-                if (sys.getServices().state(unit) == null) {
+                VirtualServiceManager.ServiceState target = sys.getServices().state(unit);
+                if (target == null) {
                     throw new CmdError("Unit " + unit + ".service could not be found.");
                 }
                 if ("start".equals(op)) {
+                    CommandResult conflict = portConflict(sys, target);
+                    if (conflict != null) {
+                        return conflict;
+                    }
                     sys.startService(unit);
                 } else if ("stop".equals(op)) {
                     sys.stopService(unit);
@@ -1251,6 +1380,10 @@ public class LinuxCommandEngine {
                 return CommandResult.ok(unit + " is " + (st.isRunning() ? "running" : "not running"));
             }
             if ("start".equals(op)) {
+                CommandResult conflict = portConflict(sys, st);
+                if (conflict != null) {
+                    return conflict;
+                }
                 sys.startService(unit);
                 return CommandResult.ok("Starting " + unit + " ... done");
             }
@@ -1287,6 +1420,24 @@ public class LinuxCommandEngine {
         });
     }
 
+    /** 服务声明的端口已被其他进程占用时返回启动失败结果，否则返回 null。 */
+    private static CommandResult portConflict(SimulatedSystem sys, VirtualServiceManager.ServiceState st) {
+        for (int port : st.getPorts()) {
+            SimProcess owner = sys.getProcesses().findByPort(port);
+            if (owner == null) {
+                continue;
+            }
+            boolean own = st.getProcesses().stream().anyMatch(p -> p.equals(owner.command()));
+            if (!own) {
+                return CommandResult.error("Job for " + st.getName() + ".service failed because the control process exited with error code.\n"
+                        + "See \"systemctl status " + st.getName() + ".service\" and \"journalctl -xe\" for details.\n"
+                        + "Caused by: java.net.BindException: Address already in use (port " + port
+                        + ", pid " + owner.pid() + " " + owner.command() + ")\n");
+            }
+        }
+        return null;
+    }
+
     private CommandResult systemctlStatus(String[] a, SimulatedSystem sys) {
         String unit = a.length > 1 ? a[1] : null;
         if (unit == null) {
@@ -1314,7 +1465,7 @@ public class LinuxCommandEngine {
                 break;
             }
         }
-        if (!st.getPorts().isEmpty()) {
+        if (st.isRunning() && !st.getPorts().isEmpty()) {
             sb.append("   Listening: ").append(st.getPorts()).append('\n');
         }
         if (health.startsWith("degraded")) {
@@ -1329,8 +1480,11 @@ public class LinuxCommandEngine {
         register("ip", (a, stdin, sys) -> {
             StringBuilder sb = new StringBuilder();
             for (VirtualNetworkManager.NetInterface ni : sys.getNetwork().getInterfaces()) {
+                String ip = ni.getIp();
+                String broadcast = ip.substring(0, ip.lastIndexOf('.') + 1) + "255";
                 sb.append("2: ").append(ni.getName()).append(": <BROADCAST,MULTICAST,UP> mtu 1500\n");
-                sb.append("    inet ").append(ni.getIp()).append("/24 brd 192.168.10.255 scope global ").append(ni.getName()).append('\n');
+                sb.append("    inet ").append(ip).append("/24 brd ").append(broadcast)
+                        .append(" scope global ").append(ni.getName()).append('\n');
             }
             return CommandResult.ok(sb.toString());
         });
@@ -1340,7 +1494,7 @@ public class LinuxCommandEngine {
             StringBuilder sb = new StringBuilder();
             sb.append("State      Recv-Q Send-Q Local Address:Port  Peer Address:Port Process\n");
             for (int p : ports) {
-                sb.append(String.format("LISTEN     0      128          0.0.0.0:%-14d 0.0.0.0:*%n", p));
+                sb.append(String.format("LISTEN     0      128          0.0.0.0:%-14d 0.0.0.0:*%s%n", p, portOwner(sys, p)));
             }
             return CommandResult.ok(sb.toString());
         });
@@ -1348,9 +1502,9 @@ public class LinuxCommandEngine {
         register("netstat", (a, stdin, sys) -> {
             List<Integer> ports = sys.listeningPorts();
             StringBuilder sb = new StringBuilder();
-            sb.append("Active Internet connections (only servers)\nProto Recv-Q Send-Q Local Address           Foreign Address         State\n");
+            sb.append("Active Internet connections (only servers)\nProto Recv-Q Send-Q Local Address           Foreign Address         State       PID/Program name\n");
             for (int p : ports) {
-                sb.append(String.format("tcp        0      0 0.0.0.0:%-18d 0.0.0.0:*               LISTEN%n", p));
+                sb.append(String.format("tcp        0      0 0.0.0.0:%-18d 0.0.0.0:*               LISTEN      %s%n", p, portOwner(sys, p)));
             }
             return CommandResult.ok(sb.toString());
         });
@@ -1360,13 +1514,19 @@ public class LinuxCommandEngine {
                 throw new CmdError("ping: usage: ping <host>");
             }
             String host = a[0];
-            String ip = sys.resolveHost(host);
+            String ip = resolveTarget(sys, host);
             boolean local = host.equals(sys.hostname()) || host.equals(sys.primaryIp()) || host.equals("localhost");
             if (ip == null && !local) {
                 throw new CmdError("ping: " + host + ": Name or service not known");
             }
             if (ip == null) {
                 ip = sys.primaryIp();
+            }
+            if (!local && !sys.isHostReachable(host) && !sys.isHostReachable(ip)) {
+                return CommandResult.error("PING " + host + " (" + ip + ") 56(84) bytes of data.\n"
+                        + "From " + sys.primaryIp() + " icmp_seq=1 Destination Host Unreachable\n"
+                        + "\n--- " + host + " ping statistics ---\n"
+                        + "3 packets transmitted, 0 received, +3 errors, 100% packet loss\n");
             }
             double lat = sys.getNetwork().getLatencyMs();
             StringBuilder sb = new StringBuilder();
@@ -1406,10 +1566,27 @@ public class LinuxCommandEngine {
                 if (sys.resolveHost(host) == null) {
                     throw new CmdError("curl: (6) Could not resolve host: " + host);
                 }
+                if (!sys.isHostReachable(host)) {
+                    throw new CmdError("curl: (28) Failed to connect to " + host + " port " + port + ": Connection timed out");
+                }
                 portOpen = true;
             }
             if (!portOpen) {
                 throw new CmdError("curl: (7) Failed to connect to " + host + " port " + port + ": Connection refused");
+            }
+            if (local) {
+                for (VirtualServiceManager.ServiceState st : sys.getServices().list()) {
+                    if (!st.isRunning() || !st.getPorts().contains(port)) {
+                        continue;
+                    }
+                    String health = sys.serviceHealth(st.getName());
+                    if (health.startsWith("degraded")) {
+                        String dep = health.substring("degraded:".length());
+                        return CommandResult.ok("<html><body><h1>500 Internal Server Error</h1>"
+                                + "<p>" + st.getName() + ": cannot connect to " + dep
+                                + " (connection refused)</p></body></html>");
+                    }
+                }
             }
             return CommandResult.ok("<html><body><h1>" + host + " - " + (port == 80 ? "nginx" : "service") + "</h1><p>OK</p></body></html>");
         });
@@ -1431,14 +1608,19 @@ public class LinuxCommandEngine {
                 throw new CmdError("traceroute: missing host");
             }
             String host = a[0];
-            String ip = sys.resolveHost(host);
+            String ip = resolveTarget(sys, host);
             if (ip == null) {
-                ip = "192.168.10.1";
+                throw new CmdError("traceroute: " + host + ": Name or service not known");
             }
             StringBuilder sb = new StringBuilder();
             sb.append("traceroute to ").append(host).append(" (").append(ip).append("), 30 hops max\n");
-            sb.append(" 1  192.168.10.1  0.50 ms\n");
-            sb.append(" 2  ").append(ip).append("  1.20 ms\n");
+            sb.append(" 1  ").append(sys.getNetwork().getInterfaces().isEmpty() ? "192.168.10.1"
+                    : sys.getNetwork().getInterfaces().get(0).getGateway()).append("  0.50 ms\n");
+            if (sys.isHostReachable(host) || sys.isHostReachable(ip)) {
+                sb.append(" 2  ").append(ip).append("  1.20 ms\n");
+            } else {
+                sb.append(" 2  * * *\n");
+            }
             return CommandResult.ok(sb.toString());
         });
     }
@@ -1499,6 +1681,8 @@ public class LinuxCommandEngine {
                 case "run" -> dockerRun(d, a);
                 case "stop" -> dockerStop(d, a);
                 case "start" -> dockerStart(d, a);
+                case "restart" -> dockerRestart(d, a);
+                case "stats" -> dockerStats(d, a);
                 case "rm" -> dockerRm(d, a);
                 case "logs" -> dockerLogs(d, a);
                 case "inspect" -> dockerInspect(d, a);
@@ -1600,6 +1784,39 @@ public class LinuxCommandEngine {
                 c.setStatus("Running");
                 sb.append(c.getName()).append('\n');
             }
+        }
+        return CommandResult.ok(sb.toString());
+    }
+
+    private static CommandResult dockerRestart(DockerState d, String[] a) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 1; i < a.length; i++) {
+            DockerState.Container c = d.findContainer(a[i]);
+            if (c == null) {
+                sb.append("Error response from daemon: No such container: ").append(a[i]).append('\n');
+            } else {
+                c.setStatus("Running");
+                sb.append(c.getName()).append('\n');
+            }
+        }
+        return CommandResult.ok(sb.toString());
+    }
+
+    private static CommandResult dockerStats(DockerState d, String[] a) {
+        boolean all = false;
+        for (String x : a) {
+            if ("-a".equals(x)) {
+                all = true;
+            }
+        }
+        List<DockerState.Container> list = all ? d.getContainers() : d.running();
+        StringBuilder sb = new StringBuilder("CONTAINER ID   NAME      CPU %     MEM USAGE / LIMIT   MEM %     NET I/O       BLOCK I/O   PIDS\n");
+        for (DockerState.Container c : list) {
+            double limit = 2048.0;
+            sb.append(String.format("%-14s %-9s %-9.1f %-19s %-9.1f %-13s %-11s %d%n",
+                    c.getId(), c.getName(), c.getCpuPercent(),
+                    String.format("%.1fMiB / %.1fGiB", c.getMemMb(), limit / 1024.0),
+                    c.getMemMb() * 100.0 / limit, "1.2kB / 0B", "0B / 0B", 5));
         }
         return CommandResult.ok(sb.toString());
     }
@@ -1727,9 +1944,21 @@ public class LinuxCommandEngine {
                 }
             }
             if (jar && jarFile != null) {
-                sys.getProcesses().spawn(sys.currentUser(), 4.0, 512, "java -jar " + jarFile);
-                sys.getLogs().append("app", "Starting application " + jarFile + " ...");
-                return CommandResult.ok("Starting application on port 8080 ...\n");
+                int port = jarPort(sys, jarFile);
+                SimProcess owner = sys.getProcesses().findByPort(port);
+                if (owner != null) {
+                    if (!isSameApp(owner.command(), jarFile)) {
+                        return CommandResult.error("APPLICATION FAILED TO START\n"
+                                + "Description:\n\nWeb server failed to start. Port " + port
+                                + " was already in use.\n\nAction:\n\nIdentify and stop the process that's listening on port "
+                                + port + " or configure this application to listen on another port.\n");
+                    }
+                    // 同一应用的旧实例：替换为新进程，端口归属保持唯一（服务本身仍在运行）
+                    sys.getProcesses().kill(owner.pid());
+                }
+                SimProcess p = sys.getProcesses().spawn(sys.currentUser(), 4.0, 512, "java -jar " + jarFile, port);
+                sys.getLogs().append("app", "Started " + jarFile + " (pid=" + p.pid() + ", port=" + port + ").");
+                return CommandResult.ok("Starting application on port " + port + " ...\n");
             }
             return CommandResult.ok("openjdk version \"17.0.9\" 2023-10-17\nOpenJDK Runtime Environment (build 17.0.9+11)\n");
         });
@@ -1748,7 +1977,7 @@ public class LinuxCommandEngine {
 
     private void registerTerminalCommands() {
         register("clear", (a, stdin, sys) -> CommandResult.ok(""));
-        register("exit", (a, stdin, sys) -> CommandResult.ok(""));
+        register("exit", (a, stdin, sys) -> CommandResult.ok(sys.popLogin() ? "logout\n" : ""));
         register("help", (a, stdin, sys) -> {
             List<String> names = commandNames();
             StringBuilder sb = new StringBuilder();

@@ -102,6 +102,18 @@ public class LabService {
                 throw new BusinessException("任务与环境不匹配");
             }
         }
+        // 同一环境下不允许并存多个进行中的会话：先结束旧会话，避免「详情/终端」指向不同会话
+        List<LabSession> running = sessionMapper.selectList(new LambdaQueryWrapper<LabSession>()
+                .eq(LabSession::getUserId, userId)
+                .eq(LabSession::getEnvironmentId, request.environmentId())
+                .eq(LabSession::getStatus, STATUS_RUNNING));
+        for (LabSession old : running) {
+            old.setStatus(STATUS_COMPLETED);
+            old.setEndedAt(LocalDateTime.now());
+            sessionMapper.updateById(old);
+            stateStore.remove(old.getId());
+        }
+
         SimulatedSystem state = SimulatedSystem.create(env.getCode());
         if (task != null) {
             FaultInjector.apply(state, task.getInitialState(), objectMapper);
@@ -118,13 +130,19 @@ public class LabService {
         return toSessionResponse(session);
     }
 
-    public SessionResponse getActiveSession(Long userId) {
+    /**
+     * 查询进行中的会话。environmentId 不为空时只看该环境的会话，
+     * 避免在 A 环境的实验页拿到 B 环境的会话（任务描述与终端环境错配）。
+     */
+    public SessionResponse getActiveSession(Long userId, Long environmentId) {
+        LambdaQueryWrapper<LabSession> query = new LambdaQueryWrapper<LabSession>()
+                .eq(LabSession::getUserId, userId)
+                .eq(LabSession::getStatus, STATUS_RUNNING);
+        if (environmentId != null) {
+            query.eq(LabSession::getEnvironmentId, environmentId);
+        }
         LabSession session = sessionMapper.selectOne(
-                new LambdaQueryWrapper<LabSession>()
-                        .eq(LabSession::getUserId, userId)
-                        .eq(LabSession::getStatus, STATUS_RUNNING)
-                        .orderByDesc(LabSession::getStartedAt)
-                        .last("LIMIT 1"));
+                query.orderByDesc(LabSession::getStartedAt).last("LIMIT 1"));
         return session == null ? null : toSessionResponse(session);
     }
 
@@ -370,7 +388,35 @@ public class LabService {
     private boolean matches(String expected, String actual) {
         String cmd = actual == null ? "" : actual.trim();
         String exp = expected == null ? "" : expected.trim();
-        return cmd.equals(exp) || cmd.startsWith(exp + " ") || exp.startsWith(cmd + " ");
+        if (exp.isEmpty() || cmd.isEmpty()) {
+            return false;
+        }
+        if (cmd.equals(exp) || cmd.startsWith(exp + " ") || exp.startsWith(cmd + " ")) {
+            return true;
+        }
+        // 任务里的期望命令常是片段（如 SQL 语句、命令名），出现在整条命令中即视为命中
+        return containsFragment(cmd, exp);
+    }
+
+    /** 片段匹配：大小写不敏感，且两侧必须是词边界（避免 kill 命中 pkill）。 */
+    private boolean containsFragment(String haystack, String needle) {
+        String h = haystack.toLowerCase();
+        String n = needle.toLowerCase();
+        int idx = h.indexOf(n);
+        while (idx >= 0) {
+            boolean leftOk = idx == 0 || !isWordChar(h.charAt(idx - 1));
+            int end = idx + n.length();
+            boolean rightOk = end >= h.length() || !isWordChar(h.charAt(end));
+            if (leftOk && rightOk) {
+                return true;
+            }
+            idx = h.indexOf(n, idx + 1);
+        }
+        return false;
+    }
+
+    private boolean isWordChar(char c) {
+        return Character.isLetterOrDigit(c) || c == '_' || c == '-';
     }
 
     private List<String> parseList(String json) {

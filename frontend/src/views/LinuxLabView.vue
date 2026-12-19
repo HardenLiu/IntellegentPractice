@@ -145,7 +145,7 @@
             <span class="terminal-bar__hint">仅模拟命令 · 不执行宿主机 Shell</span>
           </div>
           <div class="terminal-body">
-            <TerminalPanel :session-id="session?.id ?? null" />
+            <TerminalPanel :session-id="session?.id ?? null" :env-code="currentEnvCode" />
           </div>
         </div>
       </section>
@@ -229,6 +229,8 @@ const pageTitle = computed(() => {
   return current ? current.name : '运维实验室'
 })
 
+const currentEnvCode = computed(() => environments.value.find((e) => e.id === selectedEnvId.value)?.code ?? null)
+
 const memPercent = computed(() => {
   const s = serverState.value
   if (!s || !s.memTotalMb) return 0
@@ -249,9 +251,10 @@ onMounted(async () => {
       const target = code ? environments.value.find((e) => e.code === code) : null
       selectedEnvId.value = target ? target.id : environments.value[0].id
       tasks.value = await apiLabTasks(selectedEnvId.value)
-      if (tasks.value.length) selectedTask.value = tasks.value[0]
     }
-    session.value = await apiActiveSession()
+    // 只取当前环境的会话，任务详情也必须来自该会话，保证「描述」与「终端」是同一个任务
+    session.value = await apiActiveSession(selectedEnvId.value)
+    syncSelectedTask()
     await refreshServerState()
   } finally {
     loading.value = false
@@ -264,10 +267,23 @@ onBeforeUnmount(() => stopAutoRefresh())
 async function onEnvChange() {
   if (!selectedEnvId.value) return
   tasks.value = await apiLabTasks(selectedEnvId.value)
-  selectedTask.value = tasks.value[0] ?? null
+  session.value = await apiActiveSession(selectedEnvId.value)
+  syncSelectedTask()
+  await refreshServerState()
+}
+
+/** 任务详情跟随当前会话：会话里的任务优先，否则显示任务列表第一项。 */
+function syncSelectedTask() {
+  const taskId = session.value?.taskId ?? null
+  selectedTask.value = taskId == null ? (tasks.value[0] ?? null) : (tasks.value.find((t) => t.id === taskId) ?? null)
 }
 
 function selectTask(t: LabTask) {
+  // 会话进行中时详情锁定为会话的任务：点别的卡片只是预览，不会让描述与终端环境错配
+  if (session.value && session.value.status === 'RUNNING') {
+    ElMessage.info('当前任务进行中，先完成并提交，再查看其他任务')
+    return
+  }
   selectedTask.value = t
 }
 
@@ -290,7 +306,8 @@ async function freePractice() {
 async function finishSession() {
   if (!session.value) return
   scoreDetail.value = await apiFinishSession(session.value.id)
-  session.value = await apiActiveSession()
+  session.value = await apiActiveSession(selectedEnvId.value)
+  syncSelectedTask()
   showScore.value = true
   await refreshServerState()
 }

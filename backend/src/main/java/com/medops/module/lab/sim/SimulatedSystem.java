@@ -21,6 +21,7 @@ public class SimulatedSystem {
     private VirtualNetworkManager network = new VirtualNetworkManager();
     private VirtualLogManager logs = new VirtualLogManager();
     private List<String> history = new ArrayList<>();
+    private List<String> loginStack = new ArrayList<>();
     private MysqlState mysql = new MysqlState();
     private DockerState docker = new DockerState();
     private NetworkTopology topology = new NetworkTopology();
@@ -48,8 +49,16 @@ public class SimulatedSystem {
             case "network-lab" -> buildNetworkLab(s);
             default -> buildHis(s);
         }
+        seedTopologyDns(s);
         s.startInitialServices();
         return s;
+    }
+
+    /** 拓扑设备名写入 DNS，使 nslookup / ping 能解析实验里的设备名。 */
+    private static void seedTopologyDns(SimulatedSystem s) {
+        for (NetworkTopology.Device d : s.topology.getDevices()) {
+            s.network.getDnsRecords().putIfAbsent(d.getName(), d.getIp());
+        }
     }
 
     private static void setupCommonUsers(SimulatedSystem s) {
@@ -152,8 +161,8 @@ public class SimulatedSystem {
         service(s, "ssh", "OpenSSH server", List.of("sshd"), List.of(22), List.of(), 0.2, 8);
         service(s, "nginx", "HTTP reverse proxy", List.of("nginx: master"), List.of(80), List.of(), 0.5, 16);
         service(s, "java", "Java runtime", List.of("java"), List.of(), List.of(), 1.0, 128);
-        service(s, "lis-service", "LIS 检验业务系统", List.of("lis-service"), List.of(8081), List.of(), 5.0, 700);
-        service(s, "interface-service", "检验数据接口服务", List.of("interface-service"), List.of(8082), List.of("lis-service"), 3.0, 400);
+        service(s, "lis-service", "LIS 检验业务系统", List.of("lis-service"), List.of(8081), List.of("interface-service"), 5.0, 700);
+        service(s, "interface-service", "检验数据接口服务", List.of("interface-service"), List.of(8082), List.of(), 3.0, 400);
         service(s, "cron", "Job scheduler", List.of("cron"), List.of(), List.of(), 0.1, 4);
 
         resources(s, 2, 4096, 40960, 4.0, 600, 3000);
@@ -168,7 +177,7 @@ public class SimulatedSystem {
         nginxEtc.addChild(VfsNode.file("nginx.conf", "server { listen 80; proxy_pass http://127.0.0.1:8083; }\n", 0644));
         etc.addChild(nginxEtc);
         VfsNode opt = s.root.child("opt");
-        opt.addChild(VfsNode.dir("images", "pacs", "pacs", 0750));
+        opt.addChild(VfsNode.dir("images", "medops", "medops", 0755));
 
         service(s, "ssh", "OpenSSH server", List.of("sshd"), List.of(22), List.of(), 0.2, 8);
         service(s, "nginx", "HTTP reverse proxy", List.of("nginx: master"), List.of(80), List.of(), 0.5, 16);
@@ -199,6 +208,7 @@ public class SimulatedSystem {
         VfsNode opt = s.root.child("opt");
         VfsNode app = opt.child("app");
         app.addChild(VfsNode.file("application.yml", "server:\n  port: 8080\nspring:\n  datasource:\n    url: jdbc:mysql://192.168.10.40:3306/hospital\n", 0644));
+        app.addChild(VfsNode.file("old-app.jar", "<binary>\n", 0644));
         service(s, "ssh", "OpenSSH server", List.of("sshd"), List.of(22), List.of(), 0.2, 8);
         service(s, "java", "Java runtime", List.of("java"), List.of(), List.of(), 1.0, 128);
         service(s, "his-app", "Spring Boot 业务应用", List.of("his-app"), List.of(8080), List.of("mysql"), 5.0, 700);
@@ -374,7 +384,8 @@ public class SimulatedSystem {
 
     private static void network(SimulatedSystem s, String hostname, String ip) {
         s.network.setHostname(hostname);
-        s.network.getInterfaces().add(new VirtualNetworkManager.NetInterface("eth0", ip, "255.255.255.0", "192.168.10.1"));
+        String segment = ip.substring(0, ip.lastIndexOf('.') + 1);
+        s.network.getInterfaces().add(new VirtualNetworkManager.NetInterface("eth0", ip, "255.255.255.0", segment + "1"));
         s.network.getDnsRecords().put(hostname, ip);
         s.network.getDnsRecords().put("his-server", "192.168.10.10");
         s.network.getDnsRecords().put("lis-server", "192.168.10.20");
@@ -532,10 +543,17 @@ public class SimulatedSystem {
             return;
         }
         st.setRunning(true);
-        for (String pattern : st.getProcesses()) {
-            processes.spawn("root", st.getCpu(), st.getMem(), pattern);
+        for (int i = 0; i < st.getProcesses().size(); i++) {
+            int port = i < st.getPorts().size() ? st.getPorts().get(i) : 0;
+            processes.spawn("root", st.getCpu(), st.getMem(), st.getProcesses().get(i), port);
         }
+        topology.setStatus(name, "UP");
         logs.append(name, "Started " + name + ".service.");
+        for (VirtualServiceManager.ServiceState dependent : services.list()) {
+            if (dependent.isRunning() && dependent.getDependsOn().contains(name)) {
+                logs.append(dependent.getName(), "INFO: connection to " + name + " restored.");
+            }
+        }
     }
 
     public void stopService(String name) {
@@ -547,12 +565,76 @@ public class SimulatedSystem {
         for (String pattern : st.getProcesses()) {
             processes.killByPattern(pattern);
         }
+        topology.setStatus(name, "DOWN");
         logs.append(name, "Stopped " + name + ".service.");
+        for (VirtualServiceManager.ServiceState dependent : services.list()) {
+            if (dependent.isRunning() && dependent.getDependsOn().contains(name)) {
+                logs.append(dependent.getName(),
+                        "ERROR: cannot connect to " + name + " (connection refused); service degraded.");
+            }
+        }
     }
 
     public void restartService(String name) {
         stopService(name);
         startService(name);
+    }
+
+    /**
+     * 终止进程；若该进程属于某个服务的主进程，同步把服务标记为停止，
+     * 保证「服务状态 / 监听端口 / 进程列表」三者一致。
+     */
+    /** 注入故障进程；日志类进程会在 /var/log 下生成持续增长的错误日志。 */
+    public void spawnFaultProcess(String command, double cpu, double mem, int port) {
+        processes.spawn("root", cpu, mem, command, port);
+        String name = command.split("\\s+")[0];
+        if (!name.contains("logger") && !name.contains("log")) {
+            return;
+        }
+        VfsNode var = root.child("var");
+        VfsNode logDir = var == null ? null : var.child("log");
+        if (logDir == null || !logDir.isDirectory()) {
+            return;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 5000; i++) {
+            sb.append("ERROR ").append(name).append(": failed to write record, retrying...\n");
+        }
+        logDir.addChild(VfsNode.file(name + ".log", sb.toString(), 0644));
+        logs.append(name, "ERROR: log volume growing rapidly, see /var/log/" + name + ".log");
+    }
+
+    public boolean killProcess(int pid) {
+        SimProcess target = processes.getProcesses().stream()
+                .filter(p -> p.pid() == pid).findFirst().orElse(null);
+        if (target == null) {
+            return false;
+        }
+        processes.kill(pid);
+        for (VirtualServiceManager.ServiceState st : services.list()) {
+            if (st.isRunning() && st.getProcesses().stream().anyMatch(p -> p.equals(target.command()))) {
+                st.setRunning(false);
+                topology.setStatus(st.getName(), "DOWN");
+                logs.append(st.getName(), "Main process " + pid + " terminated; unit marked inactive.");
+            }
+        }
+        return true;
+    }
+
+    /** su 之前记录来源用户与工作目录，供 exit 切回。 */
+    public void pushLogin() {
+        loginStack.add(users.getCurrentUser() + '\u0000' + cwd);
+    }
+
+    public boolean popLogin() {
+        if (loginStack.isEmpty()) {
+            return false;
+        }
+        String entry = loginStack.remove(loginStack.size() - 1);
+        int sep = entry.indexOf('\u0000');
+        users.setCurrentUser(entry.substring(0, sep));
+        setCwd(entry.substring(sep + 1));
+        return true;
     }
 
     public boolean isServiceActive(String name) {
@@ -602,7 +684,39 @@ public class SimulatedSystem {
     // ---------------- 网络 ----------------
 
     public List<Integer> listeningPorts() {
-        return services.listeningPorts();
+        List<Integer> ports = new ArrayList<>(services.listeningPorts());
+        for (SimProcess p : processes.getProcesses()) {
+            if (p.port() > 0 && !ports.contains(p.port())) {
+                ports.add(p.port());
+            }
+        }
+        ports.sort(Integer::compareTo);
+        return ports;
+    }
+
+    /** 目标主机是否可达：拓扑链路上的设备必须全部 UP。 */
+    public boolean isHostReachable(String hostOrIp) {
+        String localName = localTopologyName();
+        if (localName == null) {
+            return true;
+        }
+        NetworkTopology.Device target = topology.find(hostOrIp);
+        if (target == null) {
+            target = topology.findByIp(hostOrIp);
+        }
+        if (target == null) {
+            return true;
+        }
+        return topology.reachable(localName, target.getName());
+    }
+
+    /** 本机在拓扑中的设备名（按主机名或主 IP 匹配）。 */
+    private String localTopologyName() {
+        NetworkTopology.Device self = topology.find(hostname());
+        if (self == null) {
+            self = topology.findByIp(primaryIp());
+        }
+        return self == null ? null : self.getName();
     }
 
     public String resolveHost(String host) {
@@ -628,6 +742,8 @@ public class SimulatedSystem {
 
     public List<String> getHistory() { return history; }
     public void setHistory(List<String> history) { this.history = history; }
+    public List<String> getLoginStack() { return loginStack; }
+    public void setLoginStack(List<String> loginStack) { this.loginStack = loginStack; }
 
     // ---------------- getters / setters（Jackson） ----------------
 

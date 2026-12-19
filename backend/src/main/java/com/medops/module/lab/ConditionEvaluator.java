@@ -106,6 +106,14 @@ public final class ConditionEvaluator {
                 boolean met = sys.getMysql().table(database, name) != null;
                 return new ConditionResult("表 " + database + "." + name + " 应" + (exists ? "存在" : "不存在"), met == exists);
             }
+            case "mysql_user" -> {
+                String name = c.path("name").asText();
+                boolean exists = c.path("exists").asBoolean(true);
+                // GRANT 记录的用户键形如 app_user@%，按用户部分匹配
+                boolean found = sys.getMysql().getUsers().keySet().stream()
+                        .anyMatch(k -> k.equals(name) || k.startsWith(name + "@"));
+                return new ConditionResult("数据库用户 " + name + " 应" + (exists ? "存在" : "不存在"), found == exists);
+            }
             case "mysql_row" -> {
                 String database = c.path("database").asText();
                 String table = c.path("table").asText();
